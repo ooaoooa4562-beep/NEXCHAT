@@ -8,8 +8,53 @@ from pydantic import BaseModel, EmailStr, Field
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 
-app = FastAPI(title="NEXCHAT API")
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from collections import OrderedDict
+from time import monotonic
+from threading import Lock
+
+app = FastAPI(title="NEXCHAT API", docs_url=None, redoc_url=None, openapi_url=None)
+limits = OrderedDict()
+limit_lock = Lock()
+def allowed(key, maximum, window):
+    now = monotonic()
+    with limit_lock:
+        while limits and next(iter(limits.values()))[0] <= now:
+            limits.popitem(last=False)
+        expiry, count = limits.get(key, (now + window, 0))
+        if expiry <= now:
+            expiry, count = now + window, 0
+        if count >= maximum:
+            return False
+        if key not in limits and len(limits) >= 20000:
+            return False
+        limits[key] = (expiry, count + 1)
+        return True
+
+@app.middleware("http")
+async def protect(request: Request, call_next):
+    ip = request.client.host if request.client else "unknown"
+    auth = request.url.path in ("/auth/login", "/auth/register")
+    if not allowed(("http", ip, auth), 10 if auth else 180, 60):
+        return JSONResponse({"detail":"Too many requests"}, status_code=429, headers={"Retry-After":"60"})
+    if request.method in ("POST","PUT","PATCH"):
+        size = 0
+        chunks = []
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > 65536:
+                return JSONResponse({"detail":"Request too large"},status_code=413)
+            chunks.append(chunk)
+        request._body = b"".join(chunks)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
+
 ph = PasswordHasher()
+DUMMY_HASH = ph.hash(secrets.token_urlsafe(32))
 bearer = HTTPBearer()
 def db():
     return psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=10)
@@ -41,12 +86,13 @@ def register(data:Register):
         raise HTTPException(409,"Account already exists")
 @app.post("/auth/login")
 def login(data:Login):
+    if not allowed(("account",digest(data.email.lower())), 10, 300):
+        raise HTTPException(429,"Too many attempts")
     with db() as conn:
         row=conn.execute("SELECT id,password_hash FROM users WHERE email=%s",(data.email.lower(),)).fetchone()
-        if not row:
-            raise HTTPException(401,"Invalid credentials")
         try:
-            ph.verify(row[1],data.password)
+            ph.verify(row[1] if row else DUMMY_HASH,data.password)
+            if not row: raise HTTPException(401,"Invalid credentials")
         except VerificationError:
             raise HTTPException(401,"Invalid credentials")
         return session(conn,row[0])
@@ -118,18 +164,33 @@ def send(chat:UUID,data:Message,credentials=Depends(bearer)):
         return {"id":str(row[0])}
 @app.websocket("/ws/chats/{chat}")
 async def realtime(ws:WebSocket,chat:UUID):
+    ip = ws.client.host if ws.client else 'unknown'
+    if not allowed(('ws',ip),20,60):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
-        auth=await asyncio.wait_for(ws.receive_json(),timeout=10)
+        import json
+        raw=await asyncio.wait_for(ws.receive_text(),timeout=10)
+        if len(raw)>1024: raise HTTPException(400)
+        auth=json.loads(raw)
+        if not isinstance(auth,dict): raise HTTPException(400)
         token=auth.get("token","")
+        if not isinstance(token,str) or len(token)>128: raise HTTPException(401)
         previous=None
         while True:
             rows=await asyncio.to_thread(history,token,chat)
             if rows!=previous:
                 await ws.send_json(rows)
                 previous=rows
-            await asyncio.sleep(1)
-    except (HTTPException, asyncio.TimeoutError):
+            try:
+                event=await asyncio.wait_for(ws.receive(),timeout=2)
+                if event['type']=='websocket.disconnect': return
+                await ws.close(code=1008)
+                return
+            except asyncio.TimeoutError:
+                pass
+    except (HTTPException, asyncio.TimeoutError, ValueError):
         await ws.close(code=1008)
     except WebSocketDisconnect:
         pass
