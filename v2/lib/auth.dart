@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 class AuthGate extends StatefulWidget {
-  final Widget Function(Map<String,dynamic>, Future<void> Function()) builder;
+  final Widget Function(Map<String,dynamic>, Future<void> Function(), String) builder;
   const AuthGate({super.key, required this.builder});
   @override State<AuthGate> createState()=>_AuthGateState();
 }
@@ -43,7 +43,7 @@ class _AuthGateState extends State<AuthGate> {
     if(mounted)setState((){profile=null;token=null;error=null;});
   }
   @override Widget build(BuildContext context){
-    if(profile!=null)return widget.builder(profile!,logout);
+    if(profile!=null)return widget.builder(profile!,logout,token!);
     return Scaffold(body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:420),child:Form(key:form,child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
       Icon(Icons.send_rounded,size:72,color:Theme.of(context).colorScheme.primary),
       const SizedBox(height:20),Text('NEXCHAT',textAlign:TextAlign.center,style:Theme.of(context).textTheme.headlineLarge),
