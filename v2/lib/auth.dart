@@ -1,0 +1,59 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+
+class AuthGate extends StatefulWidget {
+  final Widget Function(Map<String,dynamic>, Future<void> Function()) builder;
+  const AuthGate({super.key, required this.builder});
+  @override State<AuthGate> createState()=>_AuthGateState();
+}
+class _AuthGateState extends State<AuthGate> {
+  static const base=String.fromEnvironment('API_URL',defaultValue:'https://nexchat-api-wxqg.onrender.com');
+  final email=TextEditingController(), username=TextEditingController(), password=TextEditingController();
+  final form=GlobalKey<FormState>();
+  bool register=false,busy=false,hidden=true;
+  String? error,token;
+  Map<String,dynamic>? profile;
+  @override void dispose(){email.dispose();username.dispose();password.dispose();super.dispose();}
+  Future<Map<String,dynamic>> request(String path,{Map<String,dynamic>? body,String? access,bool post=false}) async {
+    final uri=Uri.parse('$base$path');
+    final headers={'Content-Type':'application/json',if(access!=null)'Authorization':'Bearer $access'};
+    final response=await (post?http.post(uri,headers:headers,body:jsonEncode(body??{})):http.get(uri,headers:headers)).timeout(const Duration(seconds:90));
+    if(response.statusCode<200||response.statusCode>=300){
+      throw Exception(switch(response.statusCode){401=>'Неверный email или пароль',409=>'Email или имя уже заняты',422=>'Проверьте введённые данные',429=>'Слишком много попыток',_=>'Сервер временно недоступен'});
+    }
+    return Map<String,dynamic>.from(jsonDecode(response.body) as Map);
+  }
+  Future<void> submit() async {
+    if(busy||!form.currentState!.validate())return;
+    setState((){busy=true;error=null;});
+    try {
+      final data=await request(register?'/auth/register':'/auth/login',post:true,body:{'email':email.text.trim(),'password':password.text,if(register)'username':username.text.trim()});
+      final access=data['access_token'] as String;
+      final user=await request('/auth/me',access:access);
+      if(!mounted)return;
+      setState((){token=access;profile=user;password.clear();});
+    }catch(e){if(mounted)setState(()=>error=e is Exception&&e.toString().startsWith('Exception: ')?e.toString().substring(11):'Не удалось подключиться к серверу. Попробуйте снова.');}
+    finally{if(mounted)setState(()=>busy=false);}
+  }
+  Future<void> logout() async {
+    final access=token;
+    try{if(access!=null)await request('/auth/logout',post:true,access:access);}
+    catch(_){if(mounted){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось завершить сессию на сервере. Повторите попытку.')));}return;}
+    if(mounted)setState((){profile=null;token=null;error=null;});
+  }
+  @override Widget build(BuildContext context){
+    if(profile!=null)return widget.builder(profile!,logout);
+    return Scaffold(body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:420),child:Form(key:form,child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+      Icon(Icons.send_rounded,size:72,color:Theme.of(context).colorScheme.primary),
+      const SizedBox(height:20),Text('NEXCHAT',textAlign:TextAlign.center,style:Theme.of(context).textTheme.headlineLarge),
+      Text(register?'Создайте аккаунт':'Войдите в аккаунт',textAlign:TextAlign.center),const SizedBox(height:28),
+      TextFormField(controller:email,enabled:!busy,keyboardType:TextInputType.emailAddress,decoration:const InputDecoration(labelText:'Email',prefixIcon:Icon(Icons.email_outlined),border:OutlineInputBorder()),validator:(v)=>v==null||!v.contains('@')?'Введите email':null),
+      if(register)...[const SizedBox(height:12),TextFormField(controller:username,enabled:!busy,decoration:const InputDecoration(labelText:'Имя пользователя',prefixIcon:Icon(Icons.person_outline),border:OutlineInputBorder()),validator:(v)=>!RegExp(r'^[a-z0-9_]{3,32}$').hasMatch(v??'')?'3–32 символа: a–z, 0–9, _':null)],
+      const SizedBox(height:12),TextFormField(controller:password,enabled:!busy,obscureText:hidden,decoration:InputDecoration(labelText:'Пароль',prefixIcon:const Icon(Icons.lock_outline),border:const OutlineInputBorder(),suffixIcon:IconButton(onPressed:()=>setState(()=>hidden=!hidden),icon:Icon(hidden?Icons.visibility:Icons.visibility_off))),validator:(v)=>v==null||v.isEmpty||(register&&v.length<12)||v.length>128?'Проверьте пароль (при регистрации от 12 символов)':null,onFieldSubmitted:(_)=>submit()),
+      if(error!=null)Padding(padding:const EdgeInsets.only(top:12),child:Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error))),
+      const SizedBox(height:20),FilledButton(onPressed:busy?null:submit,child:busy?const SizedBox(width:20,height:20,child:CircularProgressIndicator(strokeWidth:2)):Text(register?'Зарегистрироваться':'Войти')),
+      TextButton(onPressed:busy?null:()=>setState((){register=!register;error=null;}),child:Text(register?'Уже есть аккаунт? Войти':'Нет аккаунта? Регистрация'))
+    ])))))));
+  }
+}
