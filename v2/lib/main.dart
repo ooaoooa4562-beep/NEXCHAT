@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'auth.dart';
 
 void main() => runApp(const NexChat());
 class NexChat extends StatefulWidget {
@@ -12,11 +13,11 @@ class _NexChatState extends State<NexChat>{
     theme:ThemeData(colorSchemeSeed:const Color(0xff279bd8),useMaterial3:true),
     darkTheme:ThemeData(colorSchemeSeed:const Color(0xff279bd8),brightness:Brightness.dark,useMaterial3:true),
     themeMode:dark?ThemeMode.dark:ThemeMode.light,
-    home:Home(dark:dark,toggle:()=>setState(()=>dark=!dark)));
+    home:AuthGate(builder:(profile,logout)=>Home(key:ValueKey(profile['id']),dark:dark,toggle:()=>setState(()=>dark=!dark),profile:profile,logout:logout)));
 }
 class Home extends StatefulWidget{
-  final bool dark; final VoidCallback toggle;
-  const Home({super.key,required this.dark,required this.toggle});
+  final bool dark; final VoidCallback toggle; final Map<String,dynamic> profile; final Future<void> Function() logout;
+  const Home({super.key,required this.dark,required this.toggle,required this.profile,required this.logout});
   @override State<Home> createState()=>_HomeState();
 }
 class _HomeState extends State<Home>{
@@ -48,7 +49,7 @@ class _HomeState extends State<Home>{
   @override Widget build(BuildContext context){
     final wide=MediaQuery.sizeOf(context).width>=720;
     return Scaffold(appBar:AppBar(title:const Text('NEXCHAT'),actions:[IconButton(tooltip:'Поиск',onPressed:()=>setState(()=>searching=!searching),icon:const Icon(Icons.search)),IconButton(tooltip:'Тема',onPressed:widget.toggle,icon:Icon(widget.dark?Icons.light_mode:Icons.dark_mode))]),
-    drawer:Drawer(child:SafeArea(child:Column(children:[const DrawerHeader(child:Column(mainAxisAlignment:MainAxisAlignment.center,children:[CircleAvatar(radius:32,child:Icon(Icons.person,size:32)),SizedBox(height:12),Text('NEXCHAT 2.0'),Text('Локальный режим')])),ListTile(leading:const Icon(Icons.chat),title:const Text('Чаты'),onTap:()=>Navigator.pop(context)),ListTile(leading:const Icon(Icons.palette),title:const Text('Сменить тему'),onTap:widget.toggle),const ListTile(leading:Icon(Icons.info_outline),title:Text('Предварительная версия'))]))),
+    drawer:Drawer(child:SafeArea(child:Column(children:[DrawerHeader(child:Column(mainAxisAlignment:MainAxisAlignment.center,children:[CircleAvatar(radius:32,child:Icon(Icons.person,size:32)),SizedBox(height:12),Text(widget.profile['username']?.toString() ?? 'NEXCHAT'),Text(widget.profile['email']?.toString() ?? '')])),ListTile(leading:const Icon(Icons.chat),title:const Text('Чаты'),onTap:()=>Navigator.pop(context)),ListTile(leading:const Icon(Icons.palette),title:const Text('Сменить тему'),onTap:widget.toggle),ListTile(leading:const Icon(Icons.logout),title:const Text('Выйти'),onTap:() async {Navigator.pop(context); await widget.logout();})]))),
     body:wide?Row(children:[SizedBox(width:340,child:list()),const VerticalDivider(width:1),Expanded(child:selected==null||telegram?const Center(child:Text('Выберите чат')):Chat(key:ValueKey(selected),name:selected!,messages:messages.putIfAbsent(selected!,()=>[]),embedded:true))]):list(),
     floatingActionButton:telegram?null:FloatingActionButton(tooltip:'Новый черновик',onPressed:add,child:const Icon(Icons.edit)));
   }
