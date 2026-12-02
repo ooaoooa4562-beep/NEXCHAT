@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'auth.dart';
+import 'network_chat.dart';
 
 void main() => runApp(const NexChat());
 class NexChat extends StatefulWidget {
@@ -13,7 +14,7 @@ class _NexChatState extends State<NexChat>{
     theme:ThemeData(colorSchemeSeed:const Color(0xff279bd8),useMaterial3:true),
     darkTheme:ThemeData(colorSchemeSeed:const Color(0xff279bd8),brightness:Brightness.dark,useMaterial3:true),
     themeMode:dark?ThemeMode.dark:ThemeMode.light,
-    home:AuthGate(builder:(profile,logout)=>Home(key:ValueKey(profile['id']),dark:dark,toggle:()=>setState(()=>dark=!dark),profile:profile,logout:logout)));
+    home:AuthGate(builder:(profile,logout,token)=>NetworkHome(key:ValueKey(profile['id']),profile:profile,token:token,logout:logout,toggle:()=>setState(()=>dark=!dark))));
 }
 class Home extends StatefulWidget{
   final bool dark; final VoidCallback toggle; final Map<String,dynamic> profile; final Future<void> Function() logout;
