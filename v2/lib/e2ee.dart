@@ -1,0 +1,55 @@
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+/// Experimental single-device core. Peer keys MUST be verified out of band.
+/// Not a Double Ratchet implementation.
+class NexE2ee {
+  final _storage = const FlutterSecureStorage();
+  final _exchange = X25519();
+  final _cipher = AesGcm.with256bits();
+  final _kdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+  final String userId;
+  NexE2ee(this.userId);
+  Future<SimpleKeyPair> identity() async {
+    final name = 'nexchat.e2ee.v1.$userId';
+    final stored = await _storage.read(key: name);
+    if (stored != null) {
+      return _exchange.newKeyPairFromSeed(base64Decode(stored));
+    }
+    final pair = await _exchange.newKeyPair();
+    await _storage.write(key: name, value: base64Encode(await pair.extractPrivateKeyBytes()));
+    return pair;
+  }
+  Future<String> publicKey(SimpleKeyPair pair) async =>
+      base64Encode((await pair.extractPublicKey()).bytes);
+  Future<SecretKey> chatKey(SimpleKeyPair own, String verifiedPeerKey, String chatId) async {
+    final peer = base64Decode(verifiedPeerKey);
+    if (peer.length != 32) throw FormatException('Invalid peer key');
+    final shared = await _exchange.sharedSecretKey(keyPair: own,
+      remotePublicKey: SimplePublicKey(peer, type: KeyPairType.x25519));
+    final bytes = await shared.extractBytes();
+    if (bytes.every((b) => b == 0)) throw StateError('Invalid shared secret');
+    return _kdf.deriveKey(secretKey: SecretKey(bytes),
+      nonce: utf8.encode(chatId), info: utf8.encode('NEXCHAT/E2EE/v1'));
+  }
+  List<int> aad(String chatId, String senderId) =>
+      utf8.encode(jsonEncode(['NEXCHAT/E2EE/v1', chatId, senderId]));
+  Future<String> encrypt(String text, SecretKey key, String chatId, String senderId) async {
+    final box = await _cipher.encrypt(utf8.encode(text), secretKey: key,
+      aad: aad(chatId, senderId));
+    return jsonEncode({'v':1,'n':base64Encode(box.nonce),
+      'c':base64Encode(box.cipherText),'t':base64Encode(box.mac.bytes)});
+  }
+  Future<String> decrypt(String envelope, SecretKey key, String chatId, String senderId) async {
+    final data = jsonDecode(envelope) as Map<String,dynamic>;
+    if (data['v'] != 1) throw FormatException('Unsupported version');
+    final nonce = base64Decode(data['n'] as String);
+    final tag = base64Decode(data['t'] as String);
+    if (nonce.length != 12 || tag.length != 16) throw FormatException('Invalid envelope');
+    final clear = await _cipher.decrypt(SecretBox(base64Decode(data['c'] as String),
+      nonce: nonce, mac: Mac(tag)), secretKey: key, aad: aad(chatId, senderId));
+    return utf8.decode(Uint8List.fromList(clear));
+  }
+}
