@@ -35,7 +35,7 @@ def allowed(key, maximum, window):
 @app.middleware("http")
 async def protect(request: Request, call_next):
     ip = request.client.host if request.client else "unknown"
-    auth = request.url.path in ("/auth/login", "/auth/register")
+    auth = request.url.path in ("/auth/login", "/auth/register", "/auth/verify", "/auth/resend")
     if not allowed(("http", ip, auth), 10 if auth else 180, 60):
         return JSONResponse({"detail":"Too many requests"}, status_code=429, headers={"Retry-After":"60"})
     if request.method in ("POST","PUT","PATCH"):
@@ -81,7 +81,8 @@ def register(data:Register):
     try:
         with db() as conn:
             uid=conn.execute("INSERT INTO users(email,username,password_hash) VALUES (%s,%s,%s) RETURNING id",(data.email.lower(),data.username,ph.hash(data.password))).fetchone()[0]
-            return session(conn,uid)
+            issue_verification(conn,uid,data.email)
+            return {"verification_required":True}
     except UniqueViolation:
         raise HTTPException(409,"Account already exists")
 @app.post("/auth/login")
@@ -89,17 +90,18 @@ def login(data:Login):
     if not allowed(("account",digest(data.email.lower())), 10, 300):
         raise HTTPException(429,"Too many attempts")
     with db() as conn:
-        row=conn.execute("SELECT id,password_hash FROM users WHERE email=%s",(data.email.lower(),)).fetchone()
+        row=conn.execute("SELECT id,password_hash,email_verified FROM users WHERE email=%s",(data.email.lower(),)).fetchone()
         try:
             ph.verify(row[1] if row else DUMMY_HASH,data.password)
             if not row: raise HTTPException(401,"Invalid credentials")
         except VerificationError:
             raise HTTPException(401,"Invalid credentials")
+        if not row[2]: raise HTTPException(403,"Verify email first")
         return session(conn,row[0])
 @app.get("/auth/me")
 def me(credentials=Depends(bearer)):
     with db() as conn:
-        row=conn.execute("SELECT u.id,u.username,u.email FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=%s AND s.expires_at>now()",(digest(credentials.credentials),)).fetchone()
+        row=conn.execute("SELECT u.id,u.username,u.email FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=%s AND s.expires_at>now() AND u.email_verified",(digest(credentials.credentials),)).fetchone()
         if not row:
             raise HTTPException(401,"Invalid session")
         return {"id":str(row[0]),"username":row[1],"email":row[2]}
@@ -115,7 +117,7 @@ import asyncio
 from psycopg.rows import dict_row
 
 def identify(conn, token):
-    row=conn.execute("SELECT user_id FROM sessions WHERE token_hash=%s AND expires_at>now()",(digest(token),)).fetchone()
+    row=conn.execute("SELECT s.user_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.email_verified",(digest(token),)).fetchone()
     if not row: raise HTTPException(401,"Invalid session")
     return row[0]
 def member(conn, uid, chat):
@@ -129,7 +131,7 @@ class Message(BaseModel):
 def direct(data:Direct, credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
-        target=conn.execute("SELECT id FROM users WHERE username=%s",(data.username,)).fetchone()
+        target=conn.execute("SELECT id FROM users WHERE username=%s AND email_verified",(data.username,)).fetchone()
         if not target or target[0]==uid: raise HTTPException(404,"User not found")
         other=target[0]
         pair=":".join(sorted([str(uid),str(other)]))
@@ -160,6 +162,7 @@ def send(chat:UUID,data:Message,credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         member(conn,uid,chat)
+        validate_envelope(data.body)
         row=conn.execute("INSERT INTO messages(chat_id,sender_id,body) VALUES (%s,%s,%s) RETURNING id",(chat,uid,data.body)).fetchone()
         return {"id":str(row[0])}
 @app.websocket("/ws/chats/{chat}")
@@ -194,3 +197,71 @@ async def realtime(ws:WebSocket,chat:UUID):
         await ws.close(code=1008)
     except WebSocketDisconnect:
         pass
+
+import base64, json, smtplib, ssl
+from email.message import EmailMessage
+
+def issue_verification(conn, uid, email):
+    required=("SMTP_HOST","SMTP_USER","SMTP_PASSWORD","SMTP_FROM")
+    if not all(os.environ.get(k) for k in required):
+        raise HTTPException(503,"Email service not configured")
+    token=secrets.token_urlsafe(32)
+    conn.execute("INSERT INTO email_verifications(user_id,token_hash,expires_at) VALUES (%s,%s,now()+interval '30 minutes') ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at",(uid,digest(token)))
+    msg=EmailMessage()
+    msg["From"]=os.environ["SMTP_FROM"]
+    msg["To"]=email
+    msg["Subject"]="NEXCHAT email verification"
+    msg.set_content("Your verification code (valid 30 minutes): "+token)
+    try:
+        with smtplib.SMTP_SSL(os.environ["SMTP_HOST"],int(os.environ.get("SMTP_PORT","465")),context=ssl.create_default_context(),timeout=15) as smtp:
+            smtp.login(os.environ["SMTP_USER"],os.environ["SMTP_PASSWORD"])
+            smtp.send_message(msg)
+    except (OSError,smtplib.SMTPException):
+        raise HTTPException(503,"Email delivery unavailable")
+class Verify(BaseModel):
+    token: str = Field(min_length=43,max_length=43)
+@app.post("/auth/verify")
+def verify(data:Verify):
+    with db() as conn:
+        row=conn.execute("DELETE FROM email_verifications WHERE token_hash=%s AND expires_at>now() RETURNING user_id",(digest(data.token),)).fetchone()
+        if not row: raise HTTPException(400,"Invalid or expired code")
+        conn.execute("UPDATE users SET email_verified=true WHERE id=%s",(row[0],))
+    return {"ok":True}
+@app.post("/auth/resend")
+def resend(data:Login):
+    with db() as conn:
+        row=conn.execute("SELECT id,password_hash,email_verified FROM users WHERE email=%s",(data.email.lower(),)).fetchone()
+        try:
+            ph.verify(row[1] if row else DUMMY_HASH,data.password)
+        except VerificationError:
+            raise HTTPException(401,"Invalid credentials")
+        if not row: raise HTTPException(401,"Invalid credentials")
+        if not row[2]: issue_verification(conn,row[0],data.email)
+    return {"ok":True}
+class PublicKey(BaseModel):
+    key: str = Field(min_length=44,max_length=44)
+@app.put("/keys/me")
+def publish_key(data:PublicKey,credentials=Depends(bearer)):
+    try:
+        if len(base64.b64decode(data.key,validate=True))!=32: raise ValueError()
+    except ValueError: raise HTTPException(422,"Invalid key")
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("UPDATE users SET e2ee_public_key=%s WHERE id=%s AND (e2ee_public_key IS NULL OR e2ee_public_key=%s) RETURNING id",(data.key,uid,data.key)).fetchone()
+        if not row: raise HTTPException(409,"Identity key already registered")
+    return {"ok":True}
+@app.get("/chats/{chat}/key")
+def peer_key(chat:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        member(conn,uid,chat)
+        rows=conn.execute("SELECT u.id,u.e2ee_public_key FROM users u JOIN chat_members m ON m.user_id=u.id WHERE m.chat_id=%s AND u.id<>%s",(chat,uid)).fetchall()
+        if len(rows)!=1 or not rows[0][1]: raise HTTPException(409,"Peer key unavailable")
+        return {"user_id":str(rows[0][0]),"key":rows[0][1]}
+def validate_envelope(body):
+    try:
+        data=json.loads(body)
+        if set(data)!= {"v","n","c","t"} or data["v"]!=1: raise ValueError()
+        if len(base64.b64decode(data["n"],validate=True))!=12 or len(base64.b64decode(data["t"],validate=True))!=16 or not base64.b64decode(data["c"],validate=True): raise ValueError()
+    except (ValueError,TypeError,KeyError):
+        raise HTTPException(422,"Encrypted envelope required")
