@@ -11,6 +11,14 @@ class ChatPrefs extends ChangeNotifier {
   double size=16,radius=16;
   int color=0,wall=0;
   bool three=false,saver=false;
+  bool compact=false,bold=false,frameMetrics=false,diagnosticLogging=false,experimental=false;
+  bool cameraCapture=false;
+  final List<String> diagnosticEvents=[];
+  void recordDiagnostic(String code){
+    if(!diagnosticLogging||!const {'chats.ok','chats.error','config.ok','config.error','cache.clear','camera.test'}.contains(code))return;
+    diagnosticEvents.add('${DateTime.now().toUtc().toIso8601String()} $code');
+    if(diagnosticEvents.length>100)diagnosticEvents.removeAt(0);
+  }
   String swipe='pin';
   String? wallpaper;
   Map<String,List<String>> folders={};
@@ -27,6 +35,8 @@ class ChatPrefs extends ChangeNotifier {
     color=(m['color'] as int? ??0).clamp(0,colors.length-1).toInt();
     wall=(m['wall'] as int? ??0).clamp(0,backgrounds.length-1).toInt();
     three=m['three']==true;saver=m['saver']==true;
+    compact=m['compact']==true;bold=m['bold']==true;frameMetrics=m['frameMetrics']==true;
+    diagnosticLogging=m['diagnosticLogging']==true;experimental=m['experimental']==true;cameraCapture=m['cameraCapture']==true;
     swipe=m['swipe'] as String? ??'pin';wallpaper=m['wallpaper'] as String?;
     folders=(m['folders'] as Map? ??{}).map((k,v)=>MapEntry(k.toString(),List<String>.from(v as List)));
     pinned=Set<String>.from(m['pinned']??[]);archived=Set<String>.from(m['archived']??[]);
@@ -34,7 +44,7 @@ class ChatPrefs extends ChangeNotifier {
   }
   Future<void> save() async {
     notifyListeners();
-    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'three':three,'saver':saver,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
+    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'three':three,'saver':saver,'compact':compact,'bold':bold,'frameMetrics':frameMetrics,'diagnosticLogging':diagnosticLogging,'experimental':experimental,'cameraCapture':cameraCapture,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
   }
   Color get accent=>Color(colors[color]);
   BoxDecoration background()=>BoxDecoration(color:Color(backgrounds[wall]),image:wallpaper==null?null:DecorationImage(image:MemoryImage(base64Decode(wallpaper!)),fit:BoxFit.cover));
