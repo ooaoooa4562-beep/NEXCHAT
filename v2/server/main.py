@@ -955,7 +955,12 @@ def story_feed(owner:UUID|None=None,credentials=Depends(bearer)):
              (uid,uid,uid,uid,uid,uid,uid,owner,owner)).fetchall()
 
 @app.post("/stories",status_code=201)
-async def publish_story(request:Request,kind:Literal["text","photo","video"],audience:Literal["chats","self"]="self",caption:str="",credentials=Depends(bearer)):
+async def publish_story(request:Request,kind:Literal["text","photo","video"],audience:Literal["chats","self"]="self",credentials=Depends(bearer)):
+    try:
+        encoded=request.headers.get("X-Story-Caption","")
+        if len(encoded)>2800: raise ValueError()
+        caption=base64.b64decode(encoded,validate=True).decode("utf-8")
+    except (ValueError,UnicodeError): raise HTTPException(422,"Invalid caption")
     if len(caption)>500 or (kind=="text" and not caption.strip()): raise HTTPException(422,"Invalid caption")
     token=credentials.credentials
     def check():
