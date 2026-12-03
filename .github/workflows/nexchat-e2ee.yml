@@ -28,7 +28,12 @@ jobs:
           path: v2/pubspec.lock
           if-no-files-found: error
       - run: flutter analyze
-      - run: flutter test test
+      - name: Four independent Flutter test passes
+        run: |
+          for pass in 1 2 3 4; do
+            echo "Flutter QA pass $pass/4"
+            flutter test test --test-randomize-ordering-seed=$pass || exit 1
+          done
 
   api:
     runs-on: ubuntu-latest
@@ -46,7 +51,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r server/requirements-test.txt
-      - run: python -m pytest -q server/tests
+      - name: Four independent API test passes
+        run: |
+          for pass in 1 2 3 4; do
+            echo "API QA pass $pass/4"
+            python -m pytest -q server/tests || exit 1
+          done
         env:
           NEXCHAT_TEST_DATABASE_URL: postgresql://postgres:local-ci-test@localhost:5432/nexchat_test
 
@@ -68,6 +78,7 @@ jobs:
           name: nexchat-v2-resolved-lockfile
           path: v2
       - run: flutter pub get --enforce-lockfile
+      - run: python3 tool/fix_android_webview.py
       - run: flutter build apk --debug --no-pub
       - uses: actions/upload-artifact@v4
         with:
@@ -162,6 +173,7 @@ jobs:
           name: nexchat-v2-android-debug
           path: v2/qa-artifact
       - run: flutter pub get --enforce-lockfile
+      - run: python3 tool/fix_android_webview.py
       - run: pip install -r server/requirements-test.txt
       - name: Prepare isolated TLS backend
         run: |
