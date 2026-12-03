@@ -9,6 +9,8 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'secure_store.dart';
 import 'telegram_native.dart';
 import 'nex_browser.dart';
+import 'nex_ai.dart';
+import 'profile_music.dart';
 import 'package:video_player/video_player.dart';
 
 typedef J = Map<String,dynamic>;
@@ -20,7 +22,8 @@ J textContent(String text)=>{'@type':'formattedText','text':text,'entities':[]};
 /// Experimental, direct Telegram connection, completely separate from NEXCHAT.
 class TelegramAccount extends StatefulWidget {
   final String uid;
-  const TelegramAccount({super.key,required this.uid});
+  final ProfileApi? ai;
+  const TelegramAccount({super.key,required this.uid,this.ai});
   static const apiId=int.fromEnvironment('TELEGRAM_API_ID');
   static const apiHash=String.fromEnvironment('TELEGRAM_API_HASH');
   @override State<TelegramAccount> createState()=>_TelegramAccountState();
@@ -230,6 +233,14 @@ class _TelegramAccountState extends State<TelegramAccount> {
       await markRead(fetched.where((m)=>m['is_outgoing']!=true).map((m)=>m['id']).whereType<int>().toList());
     }catch(e){report(e);}
     finally{if(mounted&&version==historyVersion)setState(()=>loadingHistory=false);}
+  }
+  Future<void> editWithAi() async {
+    final api=widget.ai,id=selected,original=composer.text;
+    if(api==null||id==null||busy)return;
+    final result=await openNexAi(context,api,original);
+    if(!mounted||id!=selected||result==null||composer.text!=original)return;
+    if(result.length>4096){report(const TelegramError(400,'Результат превышает 4096 символов.'));return;}
+    composer.text=result;composer.selection=TextSelection.collapsed(offset:result.length);
   }
   Future<void> sendText() async {
     final id=selected,value=composer.text.trim();
@@ -448,8 +459,8 @@ class _TelegramAccountState extends State<TelegramAccount> {
       if(loadingHistory)const LinearProgressIndicator(),
       SafeArea(top:false,child:Row(children:[
         IconButton(onPressed:busy?null:attachment,icon:const Icon(Icons.attach_file)),
-        Expanded(child:TextField(controller:composer,decoration:const InputDecoration(hintText:'Сообщение в Telegram'))),
-        IconButton(onPressed:busy?null:sendText,icon:const Icon(Icons.send)),
+        Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:Theme.of(context).colorScheme.surfaceContainerHighest,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[NexAiButton(onPressed:busy||widget.ai==null?null:editWithAi),Expanded(child:TextField(controller:composer,enabled:!busy,minLines:1,maxLines:5,decoration:const InputDecoration(hintText:'Сообщение',border:InputBorder.none,contentPadding:EdgeInsets.symmetric(vertical:14,horizontal:4))))]))),
+        Padding(padding:const EdgeInsets.symmetric(horizontal:6),child:IconButton.filled(onPressed:busy?null:sendText,icon:const Icon(Icons.send))),
       ])),
     ]);
   }
