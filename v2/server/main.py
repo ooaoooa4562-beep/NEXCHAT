@@ -87,7 +87,11 @@ async def protect(request: Request, call_next):
                 return JSONResponse({"detail":"Request too large"},status_code=413)
             chunks.append(chunk)
         request._body = b"".join(chunks)
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except (psycopg.OperationalError, psycopg.InterfaceError):
+        logging.getLogger("nexchat").warning("Database temporarily unavailable")
+        response = JSONResponse({"detail":"Database temporarily unavailable"},status_code=503,headers={"Retry-After":"15"})
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Strict-Transport-Security"] = "max-age=31536000"
@@ -141,10 +145,12 @@ def register(data:Register):
                     password_hash=excluded.password_hash
                 WHERE NOT users.email_verified
                 RETURNING id""",(email,data.username,ph.hash(data.password))).fetchone()
-            if not row: raise HTTPException(409,"Account already exists")
+            if not row: raise HTTPException(409,"Email already verified")
             issue_verification(conn,row[0],email)
-            return {"verification_required":True}
-    except UniqueViolation:
+            return {"verification_required":True,"email":email,"expires_in":1800}
+    except UniqueViolation as exc:
+        if exc.diag.constraint_name and "username" in exc.diag.constraint_name:
+            raise HTTPException(409,"Username already taken")
         raise HTTPException(409,"Account already exists")
 @app.post("/auth/login")
 def login(data:Login):
@@ -428,17 +434,28 @@ def issue_verification(conn, uid, email):
     except (URLError,OSError):
         raise HTTPException(503,"Email delivery unavailable")
 class Verify(BaseModel):
-    token: str = Field(min_length=43,max_length=43)
+    token: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    # New clients bind the code to the intended credentials; older APKs
+    # still use the original high-entropy token-only verification contract.
+    email: EmailStr | None = None
+    password: str | None = Field(default=None,max_length=128)
 @app.post("/auth/verify")
 def verify(data:Verify):
     with db() as conn:
         token_hash=digest(data.token)
         # Lock the user first, just like register/resend. Re-check the token
         # after acquiring the lock so a superseded code cannot verify new credentials.
-        row=conn.execute("""SELECT u.id FROM users u JOIN email_verifications v ON v.user_id=u.id
+        row=conn.execute("""SELECT u.id,u.email,u.password_hash FROM users u JOIN email_verifications v ON v.user_id=u.id
             WHERE v.token_hash=%s AND v.expires_at>now() AND NOT u.email_verified
             FOR UPDATE OF u""",(token_hash,)).fetchone()
         if not row: raise HTTPException(400,"Invalid or expired code")
+        if data.email is not None or data.password is not None:
+            if data.email is None or data.password is None or data.email.lower()!=row[1]:
+                raise HTTPException(400,"Code does not match registration")
+            try:
+                ph.verify(row[2],data.password)
+            except VerificationError:
+                raise HTTPException(400,"Code does not match registration")
         used=conn.execute("DELETE FROM email_verifications WHERE user_id=%s AND token_hash=%s AND expires_at>now() RETURNING user_id",(row[0],token_hash)).fetchone()
         if not used: raise HTTPException(400,"Invalid or expired code")
         conn.execute("UPDATE users SET email_verified=true WHERE id=%s",(row[0],))
@@ -453,8 +470,10 @@ def resend(data:Login):
         except VerificationError:
             raise HTTPException(401,"Invalid credentials")
         if not row: raise HTTPException(401,"Invalid credentials")
-        if not row[2]: issue_verification(conn,row[0],data.email)
-    return {"ok":True}
+        if row[2]:
+            return {"ok":True,"already_verified":True,"verification_required":False}
+        issue_verification(conn,row[0],data.email.lower())
+    return {"ok":True,"verification_required":True,"expires_in":1800}
 class PublicKey(BaseModel):
     key: str = Field(min_length=44,max_length=44)
 @app.put("/keys/me")
