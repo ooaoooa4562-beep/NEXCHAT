@@ -5,7 +5,7 @@ permissions:
   contents: read
 env:
   TD_COMMIT: bc9c263e2bfee06aaab41e82db51a103376030bc
-  OPENSSL_TAG: openssl-3.5.4
+  OPENSSL_TAG: openssl-3.5.10
   NDK_VERSION: 28.2.13676358
 jobs:
   td-android:
@@ -22,6 +22,8 @@ jobs:
         with:
           path: td-output
           key: td-android-v2-${{ env.TD_COMMIT }}-${{ env.OPENSSL_TAG }}-${{ env.NDK_VERSION }}-${{ matrix.abi }}
+      - uses: android-actions/setup-android@v3
+        if: steps.native.outputs.cache-hit != 'true'
       - name: Cross-compile the official TDLib JSON ABI
         if: steps.native.outputs.cache-hit != 'true'
         env:
