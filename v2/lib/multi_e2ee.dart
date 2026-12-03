@@ -70,7 +70,22 @@ class MultiE2ee {
  Future<String> fingerprint(String chat,List<Map<String,dynamic>> rows)=>hashText(jsonEncode(['NEXCHAT/roster/v2',chat,for(final d in rows)[d['id'],d['user_id'],d['encryption_key'],d['signing_key']]]));
  String pinKey(String chat)=>'nexchat.roster.v2.$uid.$chat';
  Future<bool> trusted(String chat,List<Map<String,dynamic>> rows) async=>await storage.read(key:pinKey(chat))==await fingerprint(chat,rows);
- Future<void> trust(String chat,List<Map<String,dynamic>> rows) async=>storage.write(key:pinKey(chat),value:await fingerprint(chat,rows));
+ String historyKey(String chat)=>'${pinKey(chat)}.devices';
+ Future<Map<String,dynamic>> remembered(String chat) async{
+  final raw=await storage.read(key:historyKey(chat));
+  return raw==null?<String,dynamic>{}:Map<String,dynamic>.from(jsonDecode(raw) as Map);
+ }
+ Future<void> trust(String chat,List<Map<String,dynamic>> rows) async{
+  final past=await remembered(chat);
+  for(final d in rows){
+   final id=d['id'] as String;
+   final old=past[id] as Map?;
+   if(old!=null&&['user_id','encryption_key','signing_key'].any((k)=>old[k]!=d[k]))throw StateError('Ключ ранее известного устройства изменился');
+   past[id]=d;
+  }
+  await storage.write(key:historyKey(chat),value:jsonEncode(past));
+  await storage.write(key:pinKey(chat),value:await fingerprint(chat,rows));
+ }
  String newId(){
   final b=List<int>.generate(16,(_)=>_random.nextInt(256));
   b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;
@@ -97,7 +112,9 @@ class MultiE2ee {
   if(outer['v']!=2)throw StateError('Предыдущая версия шифрования');
   final payload=outer['payload'] as String,p=jsonDecode(payload) as Map;
   final sender=p['sender'] as String,recipient=device!['id'] as String,id=p['id'] as String;
-  final d=rows.singleWhere((d)=>d['id']==sender&&d['user_id']==senderUser);
+  final past=await remembered(chat);
+  final d=past[sender] as Map?;
+  if(d==null||d['user_id']!=senderUser)throw StateError('Неизвестный ключ отправителя');
   final ok=await _ed.verify(utf8.encode(jsonEncode(['NEXCHAT/message/v2',chat,payload])),signature:Signature(base64Decode(outer['sig'] as String),publicKey:SimplePublicKey(base64Decode(d['signing_key'] as String),type:KeyPairType.ed25519)));
   if(!ok)throw StateError('Подпись недействительна');
   final box=(p['boxes'] as Map)[recipient] as String?;
