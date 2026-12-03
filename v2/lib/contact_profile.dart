@@ -124,13 +124,14 @@ class _ContactProfileState extends State<ContactProfile>{
    if(tracks.isNotEmpty)Center(child:TextButton.icon(onPressed:()=>showModalBottomSheet(context:context,isScrollControlled:true,builder:(_)=>ProfilePlayer(api:widget.api,tracks:tracks)),icon:const Icon(Icons.music_note),label:Text('${tracks.first['artist']} — ${tracks.first['title']}',maxLines:1,overflow:TextOverflow.ellipsis))),
    const SizedBox(height:16),
    Card(child:Column(children:[
+    if(p['birthday_md']!=null)ListTile(leading:const Icon(Icons.cake_outlined),title:Text(p['birthday_md'].toString().split('-').reversed.join('.')),subtitle:const Text('День рождения')),
     if((p['bio']??'').toString().isNotEmpty)ListTile(title:Text(p['bio'].toString()),subtitle:const Text('О себе')),
     ListTile(title:Text('@${p['username']}'),subtitle:const Text('Имя пользователя'),trailing:IconButton(onPressed:qr,icon:const Icon(Icons.qr_code)),onTap:p['hide_copy']==true?null:()=>action('share')),
     if(p['auto_delete_seconds']!=0)ListTile(leading:const Icon(Icons.timer_outlined),title:const Text('Автоудаление включено'),subtitle:Text('${(p['auto_delete_seconds'] as int)~/3600} ч. для новых сообщений'),onTap:()=>action('timer'))
    ])),
    const SizedBox(height:16),
    SingleChildScrollView(scrollDirection:Axis.horizontal,child:Row(children:[for(var i=0;i<tabs.length;i++)Padding(padding:const EdgeInsets.only(right:6),child:ChoiceChip(label:Text(tabs[i]),selected:tab==i,onSelected:(_)=>chooseTab(i)))])),
-   if(tab==0)StoryStrip(key:ValueKey(p['id']),api:StoriesApi(widget.api),owner:p['id'].toString(),composer:false),
+   if(tab==0)...[const Text('Активные истории'),StoryStrip(key:ValueKey(p['id']),api:StoriesApi(widget.api),owner:p['id'].toString(),composer:false),const Text('Закреплённые истории'),StoryStrip(key:ValueKey('featured-${p['id']}'),api:StoriesApi(widget.api),owner:p['id'].toString(),composer:false,mode:'featured')],
    for(final m in rows.where(match))ListTile(leading:Icon(m['file']!=null?Icons.insert_drive_file:Icons.message_outlined),title:Text(m['body'].toString(),maxLines:2,overflow:TextOverflow.ellipsis),onTap:m['file']!=null?()=>widget.download(m):null),
    if(tab!=0&&rows.where(match).isEmpty&&!historyBusy)const Padding(padding:EdgeInsets.all(16),child:Text('Нет элементов на загруженных страницах')),
    if(tab!=0&&more&&!historyBusy)TextButton(onPressed:loadHistory,child:const Text('Загрузить ещё')),
