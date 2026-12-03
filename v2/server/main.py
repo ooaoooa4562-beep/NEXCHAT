@@ -734,11 +734,11 @@ def contact_profile(chat:UUID,credentials=Depends(bearer)):
         peer=contact_peer(conn,uid,chat)
         denied=blocked(conn,uid,peer)
         with conn.cursor(row_factory=dict_row) as cur:
-            p=cur.execute("""SELECT id,username,first_name,last_name,
+            p=cur.execute("""SELECT id,username,first_name,last_name,emoji_status,
                 CASE WHEN avatar_visibility IN ('all','chats') THEN avatar END AS avatar,
                 CASE WHEN bio_visibility IN ('all','chats') THEN bio END AS bio
                 FROM users WHERE id=%s""",(peer,)).fetchone()
-        if denied: p.update(avatar=None,bio=None)
+        if denied: p.update(avatar=None,bio=None,emoji_status='')
         pref=conn.execute("SELECT alias,muted,hide_copy FROM contact_preferences WHERE owner_id=%s AND peer_id=%s",(uid,peer)).fetchone()
         p.update(auto_delete_seconds=conn.execute("SELECT auto_delete_seconds FROM chats WHERE id=%s",(chat,)).fetchone()[0],alias=pref[0] if pref else "",muted=pref[1] if pref else False,hide_copy=pref[2] if pref else False,
           blocked=bool(conn.execute("SELECT 1 FROM blocked_users WHERE owner_id=%s AND target_id=%s",(uid,peer)).fetchone()),
@@ -926,7 +926,7 @@ def refresh_play_subscriptions():
 
 # Stories are server-readable profile publications, not E2EE chat messages.
 STORY_MAX = 8 * 1024 * 1024
-STORY_VISIBLE = """(s.user_id=%s OR (s.audience='chats'
+STORY_VISIBLE = """(s.user_id=%s OR ((s.audience='chats' OR (s.audience='close' AND EXISTS (SELECT 1 FROM story_close_friends cf WHERE cf.owner_id=s.user_id AND cf.friend_id=%s)))
  AND EXISTS (SELECT 1 FROM chat_members a JOIN chat_members b ON a.chat_id=b.chat_id
              WHERE a.user_id=%s AND b.user_id=s.user_id)
  AND NOT EXISTS (SELECT 1 FROM blocked_users bl WHERE
@@ -937,7 +937,7 @@ def purge_expired_stories():
         conn.execute("DELETE FROM stories WHERE id IN (SELECT id FROM stories WHERE expires_at<=now() ORDER BY expires_at LIMIT 200 FOR UPDATE SKIP LOCKED)")
 
 def story_access(conn, uid, story):
-    row=conn.execute("SELECT s.user_id,s.kind FROM stories s WHERE s.id=%s AND s.expires_at>now() AND "+STORY_VISIBLE,(story,uid,uid,uid,uid)).fetchone()
+    row=conn.execute("SELECT s.user_id,s.kind FROM stories s WHERE s.id=%s AND s.expires_at>now() AND "+STORY_VISIBLE,(story,uid,uid,uid,uid,uid)).fetchone()
     if not row: raise HTTPException(404,"Story unavailable")
     return row
 
@@ -952,10 +952,10 @@ def story_feed(owner:UUID|None=None,credentials=Depends(bearer)):
              FROM stories s JOIN users u ON u.id=s.user_id
              WHERE s.expires_at>now() AND """+STORY_VISIBLE+
              " AND (%s::uuid IS NULL OR s.user_id=%s::uuid) ORDER BY s.created_at DESC,s.id DESC LIMIT 100",
-             (uid,uid,uid,uid,uid,uid,uid,owner,owner)).fetchall()
+             (uid,uid,uid,uid,uid,uid,uid,uid,owner,owner)).fetchall()
 
 @app.post("/stories",status_code=201)
-async def publish_story(request:Request,kind:Literal["text","photo","video"],audience:Literal["chats","self"]="self",credentials=Depends(bearer)):
+async def publish_story(request:Request,kind:Literal["text","photo","video"],audience:Literal["chats","self","close"]="self",credentials=Depends(bearer)):
     try:
         encoded=request.headers.get("X-Story-Caption","")
         if len(encoded)>2800: raise ValueError()
@@ -1062,4 +1062,91 @@ def delete_story(story:UUID,credentials=Depends(bearer)):
         uid=identify(conn,credentials.credentials)
         row=conn.execute("DELETE FROM stories WHERE id=%s AND user_id=%s RETURNING id",(story,uid)).fetchone()
         if not row: raise HTTPException(404,"Story unavailable")
+    return {"ok":True}
+
+
+# Profile extras and restricted story audiences.
+STATUS_EMOJI = ("","😊","😎","🎮","🎧","📚","💻","🌙","🔥","✨","🚀","❤️")
+class EmojiStatus(BaseModel):
+    emoji: str = Field(max_length=16)
+@app.get("/profile/status")
+def own_status(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        return {"nex_id":str(uid),"emoji":conn.execute("SELECT emoji_status FROM users WHERE id=%s",(uid,)).fetchone()[0]}
+@app.put("/profile/status")
+def update_status(data:EmojiStatus,credentials=Depends(bearer)):
+    if data.emoji not in STATUS_EMOJI: raise HTTPException(422,"Unknown status")
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        conn.execute("UPDATE users SET emoji_status=%s WHERE id=%s",(data.emoji,uid))
+    return {"ok":True}
+
+class CloseFriends(BaseModel):
+    ids: list[UUID] = Field(max_length=100)
+@app.get("/stories/close-friends")
+def close_friends(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        with conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute("""SELECT DISTINCT u.id,u.username,
+            EXISTS(SELECT 1 FROM story_close_friends f WHERE f.owner_id=%s AND f.friend_id=u.id) AS selected
+            FROM chat_members a JOIN chat_members b ON a.chat_id=b.chat_id JOIN users u ON u.id=b.user_id
+            WHERE a.user_id=%s AND b.user_id<>%s
+            AND NOT EXISTS(SELECT 1 FROM blocked_users bl WHERE (bl.owner_id=%s AND bl.target_id=u.id) OR (bl.owner_id=u.id AND bl.target_id=%s))
+            ORDER BY u.username""",(uid,uid,uid,uid,uid)).fetchall()
+@app.put("/stories/close-friends")
+def set_close_friends(data:CloseFriends,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        lock_devices(conn,uid)
+        ids=set(data.ids)
+        for friend in ids:
+            if friend==uid or blocked(conn,uid,friend) or not conn.execute("""SELECT 1 FROM chat_members a JOIN chat_members b ON a.chat_id=b.chat_id WHERE a.user_id=%s AND b.user_id=%s LIMIT 1""",(uid,friend)).fetchone():
+                raise HTTPException(422,"Invalid friend")
+        conn.execute("DELETE FROM story_close_friends WHERE owner_id=%s",(uid,))
+        for friend in ids:
+            conn.execute("INSERT INTO story_close_friends(owner_id,friend_id) VALUES (%s,%s)",(uid,friend))
+    return {"ok":True}
+
+class StoryPoll(BaseModel):
+    question: str = Field(min_length=1,max_length=120)
+    options: list[str] = Field(min_length=2,max_length=4)
+class StoryVote(BaseModel):
+    choice: int = Field(ge=0,le=3)
+
+@app.put("/stories/{story}/poll")
+def create_story_poll(story:UUID,data:StoryPoll,credentials=Depends(bearer)):
+    options=[x.strip() for x in data.options]
+    if not data.question.strip() or any(not 1<=len(x)<=80 for x in options) or len(set(options))!=len(options):
+        raise HTTPException(422,"Invalid poll")
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if owner!=uid: raise HTTPException(404,"Story unavailable")
+        row=conn.execute("INSERT INTO story_polls(story_id,question,options) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING RETURNING story_id",(story,data.question.strip(),options)).fetchone()
+        if not row: raise HTTPException(409,"Poll already exists")
+    return {"ok":True}
+@app.get("/stories/{story}/poll")
+def get_story_poll(story:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        row=conn.execute("SELECT question,options FROM story_polls WHERE story_id=%s",(story,)).fetchone()
+        if not row: return {"poll":None}
+        vote=conn.execute("SELECT choice FROM story_votes WHERE story_id=%s AND voter_id=%s",(story,uid)).fetchone()
+        counts=[0]*len(row[1])
+        if owner==uid or vote:
+            for choice,count in conn.execute("SELECT choice,count(*) FROM story_votes WHERE story_id=%s GROUP BY choice",(story,)).fetchall():
+                counts[choice]=count
+        return {"poll":{"question":row[0],"options":row[1],"counts":counts if owner==uid or vote else None,"choice":vote[0] if vote else None,"own":owner==uid}}
+@app.put("/stories/{story}/vote")
+def vote_story(story:UUID,data:StoryVote,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if owner==uid: raise HTTPException(403,"Owner cannot vote")
+        row=conn.execute("SELECT cardinality(options) FROM story_polls WHERE story_id=%s",(story,)).fetchone()
+        if not row or data.choice>=row[0]: raise HTTPException(422,"Invalid choice")
+        conn.execute("INSERT INTO story_votes(story_id,voter_id,choice) VALUES (%s,%s,%s) ON CONFLICT(story_id,voter_id) DO UPDATE SET choice=excluded.choice",(story,uid,data.choice))
     return {"ok":True}
