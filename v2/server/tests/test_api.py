@@ -500,3 +500,49 @@ def test_google_mail_registration(api, monkeypatch):
     assert api.post("/auth/login",json=creds).status_code==403
     assert api.post("/auth/verify",json={"token":mail[0]}).is_success
     assert api.post("/auth/login",json=creds).is_success
+
+
+def test_restart_unverified_registration(api,monkeypatch):
+    mail=[]
+    monkeypatch.setenv("MAIL_PROVIDER","google")
+    import mail_bridge
+    def send(email,token):
+        mail.append((email,token))
+    monkeypatch.setattr(mail_bridge,"send",send)
+    old={"email":"retry@example.org","username":"retry_old","password":"original password 123"}
+    new={"email":"retry@example.org","username":"retry_new","password":"replacement password 456"}
+    assert api.post("/auth/register",json=old).status_code==201
+    assert api.post("/auth/login",json=old).status_code==403
+    assert api.post("/auth/register",json=new).status_code==201
+    assert len(mail)==2
+    assert api.post("/auth/verify",json={"token":mail[0][1]}).status_code==400
+    assert api.post("/auth/login",json=old).status_code==401
+    assert api.post("/auth/login",json=new).status_code==403
+    # Failed delivery must roll back changes and preserve the last usable code.
+    def reject(email,token):
+        raise main.HTTPException(503,"Email delivery unavailable")
+    monkeypatch.setattr(mail_bridge,"send",reject)
+    assert api.post("/auth/register",json=old).status_code==503
+    assert api.post("/auth/verify",json={"token":mail[1][1]}).status_code==200
+    assert api.post("/auth/verify",json={"token":mail[1][1]}).status_code==400
+    assert api.post("/auth/register",json=old).status_code==409
+    assert api.post("/auth/login",json=old).status_code==401
+    # Clear only the test process's IP rate limiter before checking login.
+    main.limits.clear()
+    result=api.post("/auth/login",json=new)
+    assert result.status_code==200,result.text
+    assert api.get("/auth/me",headers=auth(result.json()["access_token"])).json()["username"]=="retry_new"
+    with main.db() as conn:
+        assert conn.execute("SELECT count(*) FROM users WHERE email=%s",(new["email"],)).fetchone()[0]==1
+
+def test_registration_email_rate_limit(api,monkeypatch):
+    import mail_bridge
+    monkeypatch.setenv("MAIL_PROVIDER","google")
+    sent=[]
+    monkeypatch.setattr(mail_bridge,"send",lambda email,token:sent.append(token))
+    data={"email":"limited@example.org","username":"limited_user","password":"valid test password"}
+    for _ in range(5):
+        assert api.post("/auth/register",json=data).status_code==201
+    assert api.post("/auth/register",json=data).status_code==429
+    assert api.post("/auth/resend",json=data).status_code==429
+    assert len(sent)==5
