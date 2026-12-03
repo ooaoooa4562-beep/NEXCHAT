@@ -371,3 +371,40 @@ def test_close_friends_status_and_story_polls(api):
     assert api.get(path+"/poll",headers=a).json()["poll"]["counts"]==[0,1]
     assert api.put("/stories/close-friends",headers=a,json={"ids":[]}).status_code==200
     assert api.get(path+"/poll",headers=b).status_code==404
+
+
+def test_story_retention_questions_and_birthday(api):
+    aid,at=account("retain_alice")
+    bid,bt=account("retain_bob")
+    _,ct=account("retain_charlie")
+    a,b,c=auth(at),auth(bt),auth(ct)
+    chat=api.post("/chats",headers=a,json={"username":"retain_bob"}).json()["id"]
+    assert api.put("/profile/birthday",headers=a,json={"month_day":"02-30","shared":True}).status_code==422
+    assert api.put("/profile/birthday",headers=a,json={"month_day":"02-29","shared":False}).status_code==200
+    assert api.get(f"/chats/{chat}/contact",headers=b).json()["birthday_md"] is None
+    assert api.put("/profile/birthday",headers=a,json={"month_day":"02-29","shared":True}).status_code==200
+    assert api.get(f"/chats/{chat}/contact",headers=b).json()["birthday_md"]=="02-29"
+    r=api.post("/stories",headers={**a,"X-Story-Caption":b64(b"Retain")},params={"kind":"text","audience":"chats"},content=b"")
+    assert r.status_code==201,r.text
+    story=r.json()["id"]
+    path=f"/stories/{story}"
+    assert api.put(path+"/question",headers=a,json={"prompt":"What do you think?"}).status_code==200
+    assert api.put(path+"/answer",headers=b,json={"answer":"Hello"}).status_code==200
+    assert api.get(path+"/question",headers=a).json()["answers"][0]["answer"]=="Hello"
+    assert api.get(path+"/question",headers=c).status_code==404
+    assert api.put(path+"/retention",headers=b,json={"archived":True,"featured":False}).status_code==404
+    assert api.put(path+"/retention",headers=a,json={"archived":True,"featured":False}).status_code==200
+    with main.db() as conn:
+        conn.execute("UPDATE stories SET expires_at=now()-interval '1 second' WHERE id=%s",(story,))
+    main.purge_expired_stories()
+    assert api.get(path+"/question",headers=b).status_code==404
+    assert len(api.get("/stories",headers=a,params={"mode":"archive"}).json())==1
+    assert api.get("/stories",headers=b,params={"mode":"archive","owner":aid}).json()==[]
+    assert api.put(path+"/retention",headers=a,json={"archived":True,"featured":True}).status_code==200
+    assert api.get("/stories",headers=b).json()==[]
+    assert len(api.get("/stories",headers=b,params={"mode":"featured","owner":aid}).json())==1
+    assert api.get("/stories",headers=c,params={"mode":"featured","owner":aid}).json()==[]
+    assert api.put(path+"/retention",headers=a,json={"archived":False,"featured":False}).status_code==200
+    main.purge_expired_stories()
+    assert api.get(path+"/question",headers=a).status_code==404
+    assert api.get("/auth/login-events",headers=a).status_code==200
