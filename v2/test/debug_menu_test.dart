@@ -31,4 +31,23 @@ void main(){
    expect(p.diagnosticEvents.every((v)=>v.endsWith(' chats.ok')),isTrue);
    p.dispose();
  });
+ testWidgets('Debug reload callback and local cache clear are functional',(tester)async{
+   final prefs=ChatPrefs('qa-debug-menu');
+   var reloads=0;
+   await tester.pumpWidget(MaterialApp(home:DebugMenu(prefs:prefs,base:'https://example.org',reloadChats:()async{reloads++;},clearChats:()async{},addContact:()async{})));
+   await tester.tap(find.text('Перезагрузить контакты'));
+   await tester.pumpAndSettle();
+   expect(reloads,1);
+   expect(find.text('Готово'),findsOneWidget);
+   final disabled=find.widgetWithText(ListTile,'Сбросить контакты');
+   await tester.ensureVisible(disabled);
+   expect(tester.widget<ListTile>(disabled).enabled,isFalse);
+   final clear=find.text('Очистить кэш изображений');
+   await tester.scrollUntilVisible(clear,200);
+   await tester.tap(clear);
+   await tester.pumpAndSettle();
+   expect(tester.takeException(),isNull);
+   await tester.pumpWidget(const SizedBox.shrink());
+   prefs.dispose();
+ });
 }
