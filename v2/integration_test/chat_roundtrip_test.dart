@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:nexchat/main.dart' as app;
+import 'package:nexchat/secure_store.dart';
 
 class QaTls extends HttpOverrides {
  final SecurityContext context;
@@ -68,7 +69,16 @@ void main(){
    await waitFor(find.text('Все чаты'));
   }
   app.main();await tester.pump();
-  await login('qa_bob');await logout();
+  await login('qa_bob');
+  final saved=await const SecureStore().read(key:'nexchat.auth.session.v1');
+  expect(saved,isNotNull);
+  await tester.pumpWidget(const SizedBox.shrink());
+  await tester.pump();
+  app.main();await tester.pump();
+  await waitFor(find.text('Все чаты'),seconds:60);
+  expect(await const SecureStore().read(key:'nexchat.auth.session.v1'),saved);
+  await logout();
+  expect(await const SecureStore().read(key:'nexchat.auth.session.v1'),isNull);
   await login('qa_alice');
   await tap(find.byType(FloatingActionButton));
   await waitFor(find.byType(TextField));
