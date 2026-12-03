@@ -4,11 +4,16 @@ import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 import 'local_lock.dart';
+import 'chat_preferences.dart';
+import 'privacy_settings.dart';
 
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
   final String token, base;
-  const AccountSettings({super.key,required this.profile,required this.token,required this.base});
+  final ChatPrefs prefs;
+  final List<dynamic> chats;
+  final VoidCallback toggleTheme;
+  const AccountSettings({super.key,required this.profile,required this.token,required this.base,required this.prefs,required this.chats,required this.toggleTheme});
   @override State<AccountSettings> createState()=>_AccountSettingsState();
 }
 class _AccountSettingsState extends State<AccountSettings> {
@@ -85,6 +90,9 @@ class _AccountSettingsState extends State<AccountSettings> {
     TextField(controller:bio,maxLength:250,maxLines:3,decoration:const InputDecoration(labelText:'О себе')),
     FilledButton(onPressed:busy?null:save,child:const Text('Сохранить профиль')),
     const Divider(height:40),
+    ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),
+    ListTile(leading:const Icon(Icons.folder_outlined),title:const Text('Папки с чатами'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>FolderSettings(prefs:widget.prefs,chats:widget.chats)))),
+    ListTile(leading:const Icon(Icons.shield_outlined),title:const Text('Приватность, чёрный список и устройства'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PrivacySettings(base:widget.base,token:widget.token)))),
     Text('Конфиденциальность и безопасность',style:Theme.of(context).textTheme.titleLarge),
     ListTile(leading:const Icon(Icons.cloud_outlined),title:const Text('Облачный пароль'),subtitle:Text(profile['cloud_password_enabled']==true?'Включён':'Выключен'),onTap:busy?null:cloud),
     ListTile(leading:const Icon(Icons.pin_outlined),title:const Text('Код-пароль приложения'),subtitle:const Text('Локальная блокировка'),onTap:busy?null:()=>configurePin(context,profile['id'].toString())),
