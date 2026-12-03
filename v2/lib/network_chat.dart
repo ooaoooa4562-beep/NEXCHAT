@@ -9,6 +9,7 @@ import 'conversation_tools.dart';
 import 'attachments.dart';
 import 'contact_profile.dart';
 import 'profile_music.dart';
+import 'message_capture.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'dart:convert';
@@ -234,24 +235,28 @@ class _LiveChatState extends State<LiveChat>{
      },
    )));
  }
- Future<void> attach(bool photo,{bool camera=false}) async {
+ Future<void> attach(bool photo,{bool camera=false,String? capture}) async {
    if(sending || verifiedRoster==null)return;
    setState(()=>sending=true);
    final client=HttpClient()..connectionTimeout=const Duration(seconds:20);
    transfer=client;
    try {
+     CapturedMessage? recorded;
      XFile? chosen;
-     if(photo){
+     if(capture!=null){
+       recorded=await Navigator.push<CapturedMessage>(context,MaterialPageRoute(builder:(_)=>MessageCapture(prefs:widget.prefs,video:capture=='video')));
+       if(recorded==null||!mounted)return;
+     }else if(photo){
        chosen=await ImagePicker().pickImage(source:camera?ImageSource.camera:ImageSource.gallery,maxWidth:1920,maxHeight:1920,imageQuality:80);
      }else{
        final pick=await FilePicker.platform.pickFiles(withData:false);
        if(pick!=null)chosen=pick.xFiles.single;
      }
      if(camera)widget.prefs.recordDiagnostic('camera.test');
-     if(chosen==null || !mounted)return;
-     if(await chosen.length()>maxAttachmentBytes)throw const FormatException('Лимит файла — 8 МиБ');
-     final bytes=await boundedRead(chosen.openRead(),maxAttachmentBytes);
-     final sealed=await PrivateAttachment.seal(chosen.name,bytes,chatId);
+     if(!mounted||(chosen==null&&recorded==null))return;
+     if(chosen!=null&&await chosen.length()>maxAttachmentBytes)throw const FormatException('Лимит файла — 8 МиБ');
+     final bytes=recorded?.bytes??await boundedRead(chosen!.openRead(),maxAttachmentBytes);
+     final sealed=await PrivateAttachment.seal(recorded?.name??chosen!.name,bytes,chatId);
      final fresh=await widget.multi.roster(chatId);
      if(!await widget.multi.trusted(chatId,fresh)){await prepare();return;}
      final envelope=await widget.multi.encrypt(await sealed.file.descriptor(),chatId,fresh);
@@ -279,7 +284,11 @@ class _LiveChatState extends State<LiveChat>{
      final bytes=await boundedRead(response,file.size+28).timeout(const Duration(seconds:90));
      final clear=await file.open(bytes,chatId);
      if(!mounted)return;
-     await FilePicker.platform.saveFile(dialogTitle:'Сохранить расшифрованный файл',fileName:file.name,bytes:clear);
+     if(isRecordedVoice(file.name)||(isRecordedVideo(file.name)&&Platform.isAndroid)){
+       await showModalBottomSheet<void>(context:context,isScrollControlled:true,builder:(_)=>RecordedPlayback(bytes:clear,video:isRecordedVideo(file.name)));
+     }else{
+       await FilePicker.platform.saveFile(dialogTitle:'Сохранить расшифрованный файл',fileName:file.name,bytes:clear);
+     }
    }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось проверить или сохранить файл')));}
    finally{client.close(force:true);transfer=null;if(mounted)setState(()=>sending=false);}
  }
@@ -347,11 +356,11 @@ class _LiveChatState extends State<LiveChat>{
  }else{
  body=Container(decoration:widget.prefs.background(),child:Column(children:[
  Expanded(child:ListView(reverse:true,padding:const EdgeInsets.all(16),children:[
- for(final m in messages.reversed)GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:()=>messageMenu(m),onSecondaryTap:()=>messageMenu(m),child:Align(alignment:m['sender_id']==widget.uid?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:const EdgeInsets.all(4),padding:EdgeInsets.all(widget.prefs.compact?8:12),decoration:BoxDecoration(color:m['sender_id']==widget.uid?widget.prefs.accent:const Color(0xff263747),borderRadius:BorderRadius.circular(widget.prefs.radius)),child:Text(m['file']==null?m['body'].toString():'📎 ${m["body"]} · Скачать',style:TextStyle(color:Colors.white,fontSize:widget.prefs.size,fontWeight:widget.prefs.bold?FontWeight.bold:FontWeight.normal)))))
+ for(final m in messages.reversed)GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:()=>messageMenu(m),onSecondaryTap:()=>messageMenu(m),child:Align(alignment:m['sender_id']==widget.uid?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:const EdgeInsets.all(4),padding:EdgeInsets.all(widget.prefs.compact?8:12),decoration:BoxDecoration(color:m['sender_id']==widget.uid?widget.prefs.accent:const Color(0xff263747),borderRadius:BorderRadius.circular(widget.prefs.radius)),child:Text(m['file']==null?m['body'].toString():isRecordedVoice((m['file'] as PrivateAttachment).name)?'🎙 Голосовое сообщение · Воспроизвести':isRecordedVideo((m['file'] as PrivateAttachment).name)?'🎥 Видеосообщение · Открыть':'📎 ${m["body"]} · Скачать',style:TextStyle(color:Colors.white,fontSize:widget.prefs.size,fontWeight:widget.prefs.bold?FontWeight.bold:FontWeight.normal)))))
  ])),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
- SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera'),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:2800,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
+ SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:2800,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
  ]));
  }
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
