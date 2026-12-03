@@ -9,18 +9,18 @@ class AuthGate extends StatefulWidget {
 }
 class _AuthGateState extends State<AuthGate> {
   static const base=String.fromEnvironment('API_URL',defaultValue:'https://nexchat-api-wxqg.onrender.com');
-  final email=TextEditingController(), username=TextEditingController(), password=TextEditingController();
+  final email=TextEditingController(), username=TextEditingController(), password=TextEditingController(), code=TextEditingController();
   final form=GlobalKey<FormState>();
-  bool register=false,busy=false,hidden=true;
+  bool register=false,busy=false,hidden=true, verifying=false;
   String? error,token;
   Map<String,dynamic>? profile;
-  @override void dispose(){email.dispose();username.dispose();password.dispose();super.dispose();}
+  @override void dispose(){email.dispose();username.dispose();password.dispose();code.dispose();super.dispose();}
   Future<Map<String,dynamic>> request(String path,{Map<String,dynamic>? body,String? access,bool post=false}) async {
     final uri=Uri.parse('$base$path');
     final headers={'Content-Type':'application/json',if(access!=null)'Authorization':'Bearer $access'};
     final response=await (post?http.post(uri,headers:headers,body:jsonEncode(body??{})):http.get(uri,headers:headers)).timeout(const Duration(seconds:90));
     if(response.statusCode<200||response.statusCode>=300){
-      throw Exception(switch(response.statusCode){401=>'Неверный email или пароль',409=>'Email или имя уже заняты',422=>'Проверьте введённые данные',429=>'Слишком много попыток',_=>'Сервер временно недоступен'});
+      throw Exception(switch(response.statusCode){400=>'Неверный или просроченный код',401=>'Неверный email или пароль',403=>'Подтвердите email',409=>'Email или имя уже заняты',422=>'Проверьте введённые данные',429=>'Слишком много попыток',_=>'Сервер временно недоступен'});
     }
     return Map<String,dynamic>.from(jsonDecode(response.body) as Map);
   }
@@ -29,11 +29,30 @@ class _AuthGateState extends State<AuthGate> {
     setState((){busy=true;error=null;});
     try {
       final data=await request(register?'/auth/register':'/auth/login',post:true,body:{'email':email.text.trim(),'password':password.text,if(register)'username':username.text.trim()});
+      if(data['verification_required']==true){if(mounted)setState((){verifying=true;register=false;});return;}
       final access=data['access_token'] as String;
       final user=await request('/auth/me',access:access);
       if(!mounted)return;
       setState((){token=access;profile=user;password.clear();});
     }catch(e){if(mounted)setState(()=>error=e is Exception&&e.toString().startsWith('Exception: ')?e.toString().substring(11):'Не удалось подключиться к серверу. Попробуйте снова.');}
+    finally{if(mounted)setState(()=>busy=false);}
+  }
+  Future<void> verifyEmail() async {
+    if(busy || code.text.trim().length!=43)return;
+    setState((){busy=true;error=null;});
+    try {
+      await request('/auth/verify',post:true,body:{'token':code.text.trim()});
+      if(mounted)setState((){verifying=false;register=false;code.clear();});
+    }catch(e){if(mounted)setState(()=>error=e.toString());}
+    finally{if(mounted)setState(()=>busy=false);}
+  }
+  Future<void> resend() async {
+    if(busy)return;
+    setState((){busy=true;error=null;});
+    try {
+      await request('/auth/resend',post:true,body:{'email':email.text.trim(),'password':password.text});
+      if(mounted)setState(()=>verifying=true);
+    }catch(e){if(mounted)setState(()=>error=e.toString());}
     finally{if(mounted)setState(()=>busy=false);}
   }
   Future<void> logout() async {
@@ -44,6 +63,7 @@ class _AuthGateState extends State<AuthGate> {
   }
   @override Widget build(BuildContext context){
     if(profile!=null)return widget.builder(profile!,logout,token!);
+    if(verifying)return Scaffold(body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:420),child:Column(mainAxisSize:MainAxisSize.min,children:[const Icon(Icons.mark_email_unread_outlined,size:64),const Text('Подтверждение почты'),const Text('Вставьте код из письма NEXCHAT'),TextField(controller:code,enabled:!busy,autocorrect:false,decoration:const InputDecoration(labelText:'Код подтверждения')),if(error!=null)Text(error!),FilledButton(onPressed:busy?null:verifyEmail,child:const Text('Подтвердить')),TextButton(onPressed:busy?null:resend,child:const Text('Отправить повторно')),TextButton(onPressed:busy?null:()=>setState(()=>verifying=false),child:const Text('Назад'))]))))));
     return Scaffold(body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:420),child:Form(key:form,child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
       Icon(Icons.send_rounded,size:72,color:Theme.of(context).colorScheme.primary),
       const SizedBox(height:20),Text('NEXCHAT',textAlign:TextAlign.center,style:Theme.of(context).textTheme.headlineLarge),
@@ -53,6 +73,7 @@ class _AuthGateState extends State<AuthGate> {
       const SizedBox(height:12),TextFormField(controller:password,enabled:!busy,obscureText:hidden,decoration:InputDecoration(labelText:'Пароль',prefixIcon:const Icon(Icons.lock_outline),border:const OutlineInputBorder(),suffixIcon:IconButton(onPressed:()=>setState(()=>hidden=!hidden),icon:Icon(hidden?Icons.visibility:Icons.visibility_off))),validator:(v)=>v==null||v.isEmpty||(register&&v.length<12)||v.length>128?'Проверьте пароль (при регистрации от 12 символов)':null,onFieldSubmitted:(_)=>submit()),
       if(error!=null)Padding(padding:const EdgeInsets.only(top:12),child:Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error))),
       const SizedBox(height:20),FilledButton(onPressed:busy?null:submit,child:busy?const SizedBox(width:20,height:20,child:CircularProgressIndicator(strokeWidth:2)):Text(register?'Зарегистрироваться':'Войти')),
+      if(!register)TextButton(onPressed:busy?null:resend,child:const Text('Получить код подтверждения')),
       TextButton(onPressed:busy?null:()=>setState((){register=!register;error=null;}),child:Text(register?'Уже есть аккаунт? Войти':'Нет аккаунта? Регистрация'))
     ])))))));
   }
