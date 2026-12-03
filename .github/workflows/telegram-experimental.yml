@@ -24,6 +24,8 @@ jobs:
           key: td-android-v2-${{ env.TD_COMMIT }}-${{ env.OPENSSL_TAG }}-${{ env.NDK_VERSION }}-${{ matrix.abi }}
       - uses: android-actions/setup-android@v3
         if: steps.native.outputs.cache-hit != 'true'
+        with:
+          packages: platform-tools
       - name: Cross-compile the official TDLib JSON ABI
         if: steps.native.outputs.cache-hit != 'true'
         env:
