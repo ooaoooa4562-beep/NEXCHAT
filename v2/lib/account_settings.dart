@@ -6,6 +6,7 @@ import 'package:image/image.dart' as img;
 import 'local_lock.dart';
 import 'chat_preferences.dart';
 import 'privacy_settings.dart';
+import 'profile_music.dart';
 
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
@@ -90,6 +91,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     TextField(controller:bio,maxLength:250,maxLines:3,decoration:const InputDecoration(labelText:'О себе')),
     FilledButton(onPressed:busy?null:save,child:const Text('Сохранить профиль')),
     const Divider(height:40),
+    ListTile(leading:const Icon(Icons.library_music),title:const Text('Музыка в профиле'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>OwnMusic(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),
     ListTile(leading:const Icon(Icons.folder_outlined),title:const Text('Папки с чатами'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>FolderSettings(prefs:widget.prefs,chats:widget.chats)))),
     ListTile(leading:const Icon(Icons.shield_outlined),title:const Text('Приватность, чёрный список и устройства'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PrivacySettings(base:widget.base,token:widget.token)))),
