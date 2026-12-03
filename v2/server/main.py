@@ -111,6 +111,8 @@ class Login(BaseModel):
 def session(conn, uid, device_name="NEXCHAT"):
     token = secrets.token_urlsafe(48)
     conn.execute("INSERT INTO sessions(token_hash,user_id,expires_at,device_name) VALUES (%s,%s,%s,%s)",(digest(token),uid,datetime.now(timezone.utc)+timedelta(days=7),device_name))
+    conn.execute("INSERT INTO account_login_events(user_id,device_name) VALUES (%s,%s)",(uid,device_name))
+    conn.execute("DELETE FROM account_login_events WHERE user_id=%s AND id NOT IN (SELECT id FROM account_login_events WHERE user_id=%s ORDER BY created_at DESC,id DESC LIMIT 50)",(uid,uid))
     return {"access_token":token,"token_type":"bearer"}
 @app.get("/health")
 def health():
@@ -734,11 +736,11 @@ def contact_profile(chat:UUID,credentials=Depends(bearer)):
         peer=contact_peer(conn,uid,chat)
         denied=blocked(conn,uid,peer)
         with conn.cursor(row_factory=dict_row) as cur:
-            p=cur.execute("""SELECT id,username,first_name,last_name,emoji_status,
+            p=cur.execute("""SELECT id,username,first_name,last_name,emoji_status, CASE WHEN birthday_shared THEN birthday_md END AS birthday_md,
                 CASE WHEN avatar_visibility IN ('all','chats') THEN avatar END AS avatar,
                 CASE WHEN bio_visibility IN ('all','chats') THEN bio END AS bio
                 FROM users WHERE id=%s""",(peer,)).fetchone()
-        if denied: p.update(avatar=None,bio=None,emoji_status='')
+        if denied: p.update(avatar=None,bio=None,emoji_status='',birthday_md=None)
         pref=conn.execute("SELECT alias,muted,hide_copy FROM contact_preferences WHERE owner_id=%s AND peer_id=%s",(uid,peer)).fetchone()
         p.update(auto_delete_seconds=conn.execute("SELECT auto_delete_seconds FROM chats WHERE id=%s",(chat,)).fetchone()[0],alias=pref[0] if pref else "",muted=pref[1] if pref else False,hide_copy=pref[2] if pref else False,
           blocked=bool(conn.execute("SELECT 1 FROM blocked_users WHERE owner_id=%s AND target_id=%s",(uid,peer)).fetchone()),
@@ -934,23 +936,26 @@ STORY_VISIBLE = """(s.user_id=%s OR ((s.audience='chats' OR (s.audience='close' 
 
 def purge_expired_stories():
     with db() as conn:
-        conn.execute("DELETE FROM stories WHERE id IN (SELECT id FROM stories WHERE expires_at<=now() ORDER BY expires_at LIMIT 200 FOR UPDATE SKIP LOCKED)")
+        conn.execute("DELETE FROM stories WHERE id IN (SELECT id FROM stories WHERE expires_at<=now() AND NOT archived AND NOT featured ORDER BY expires_at LIMIT 200 FOR UPDATE SKIP LOCKED)")
 
 def story_access(conn, uid, story):
-    row=conn.execute("SELECT s.user_id,s.kind FROM stories s WHERE s.id=%s AND s.expires_at>now() AND "+STORY_VISIBLE,(story,uid,uid,uid,uid,uid)).fetchone()
+    row=conn.execute("SELECT s.user_id,s.kind FROM stories s WHERE s.id=%s AND (s.expires_at>now() OR s.featured OR (s.archived AND s.user_id=%s)) AND "+STORY_VISIBLE,(story,uid,uid,uid,uid,uid,uid)).fetchone()
     if not row: raise HTTPException(404,"Story unavailable")
     return row
 
 @app.get("/stories")
-def story_feed(owner:UUID|None=None,credentials=Depends(bearer)):
+def story_feed(owner:UUID|None=None,mode:Literal["active","archive","featured"]="active",credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
+        if mode=="archive": owner=uid
+        if mode=="featured" and owner is None: raise HTTPException(422,"Owner required")
+        condition={"active":"s.expires_at>now()","archive":"s.archived","featured":"s.featured"}[mode]
         with conn.cursor(row_factory=dict_row) as cur:
-            return cur.execute("""SELECT s.id,s.user_id,u.username,s.kind,s.caption,s.audience,s.created_at,s.expires_at,
+            return cur.execute("""SELECT s.id,s.user_id,u.username,s.kind,s.caption,s.audience,s.created_at,s.expires_at,s.archived,s.featured,
              s.user_id=%s AS own, EXISTS(SELECT 1 FROM story_views v WHERE v.story_id=s.id AND v.viewer_id=%s) AS seen,
              (SELECT r.reaction FROM story_reactions r WHERE r.story_id=s.id AND r.viewer_id=%s) AS reaction
              FROM stories s JOIN users u ON u.id=s.user_id
-             WHERE s.expires_at>now() AND """+STORY_VISIBLE+
+             WHERE """+condition+" AND "+STORY_VISIBLE+
              " AND (%s::uuid IS NULL OR s.user_id=%s::uuid) ORDER BY s.created_at DESC,s.id DESC LIMIT 100",
              (uid,uid,uid,uid,uid,uid,uid,uid,owner,owner)).fetchall()
 
@@ -1004,7 +1009,7 @@ def story_media(story:UUID,credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         _,kind=story_access(conn,uid,story)
-        row=conn.execute("SELECT media FROM stories WHERE id=%s AND expires_at>now()",(story,)).fetchone()
+        row=conn.execute("SELECT media FROM stories WHERE id=%s",(story,)).fetchone()
         if not row or row[0] is None: raise HTTPException(404,"Media unavailable")
         return Response(bytes(row[0]),media_type="image/jpeg" if kind=="photo" else "video/mp4")
 
@@ -1149,4 +1154,89 @@ def vote_story(story:UUID,data:StoryVote,credentials=Depends(bearer)):
         row=conn.execute("SELECT cardinality(options) FROM story_polls WHERE story_id=%s",(story,)).fetchone()
         if not row or data.choice>=row[0]: raise HTTPException(422,"Invalid choice")
         conn.execute("INSERT INTO story_votes(story_id,voter_id,choice) VALUES (%s,%s,%s) ON CONFLICT(story_id,voter_id) DO UPDATE SET choice=excluded.choice",(story,uid,data.choice))
+    return {"ok":True}
+
+
+class BirthdayUpdate(BaseModel):
+    month_day: str | None = Field(default=None,pattern=r"^[0-9]{2}-[0-9]{2}$")
+    shared: bool = False
+
+@app.get("/profile/birthday")
+def get_birthday(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("SELECT birthday_md,birthday_shared FROM users WHERE id=%s",(uid,)).fetchone()
+        return {"month_day":row[0],"shared":row[1]}
+
+@app.put("/profile/birthday")
+def set_birthday(data:BirthdayUpdate,credentials=Depends(bearer)):
+    if data.month_day:
+        try: datetime.strptime("2000-"+data.month_day,"%Y-%m-%d")
+        except ValueError: raise HTTPException(422,"Invalid date")
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        conn.execute("UPDATE users SET birthday_md=%s,birthday_shared=%s WHERE id=%s",(data.month_day,bool(data.month_day and data.shared),uid))
+    return {"ok":True}
+
+@app.get("/auth/login-events")
+def login_events(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        with conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute("SELECT id,device_name,created_at FROM account_login_events WHERE user_id=%s ORDER BY created_at DESC,id DESC LIMIT 50",(uid,)).fetchall()
+
+class StoryRetention(BaseModel):
+    archived: bool
+    featured: bool
+
+@app.put("/stories/{story}/retention")
+def retain_story(story:UUID,data:StoryRetention,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        lock_devices(conn,uid)
+        owner,_=story_access(conn,uid,story)
+        if owner!=uid: raise HTTPException(404,"Story unavailable")
+        for field,limit,enabled in (("archived",20,data.archived),("featured",5,data.featured)):
+            if enabled and conn.execute("SELECT count(*) FROM stories WHERE user_id=%s AND id<>%s AND "+field,(uid,story)).fetchone()[0]>=limit:
+                raise HTTPException(409,"Retention limit")
+        conn.execute("UPDATE stories SET archived=%s,featured=%s WHERE id=%s AND user_id=%s",(data.archived,data.featured,story,uid))
+    return {"ok":True}
+
+class StoryQuestion(BaseModel):
+    prompt: str = Field(min_length=1,max_length=120)
+class StoryAnswer(BaseModel):
+    answer: str = Field(min_length=1,max_length=300)
+
+@app.get("/stories/{story}/question")
+def get_question(story:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        row=conn.execute("SELECT prompt FROM story_questions WHERE story_id=%s",(story,)).fetchone()
+        if not row:return {"prompt":None,"answers":[]}
+        with conn.cursor(row_factory=dict_row) as cur:
+            answers=cur.execute("SELECT u.username,a.answer FROM story_answers a JOIN users u ON u.id=a.author_id WHERE a.story_id=%s AND (%s OR a.author_id=%s) ORDER BY u.username LIMIT 200",(story,owner==uid,uid)).fetchall()
+        return {"prompt":row[0],"answers":answers}
+
+@app.put("/stories/{story}/question")
+def create_question(story:UUID,data:StoryQuestion,credentials=Depends(bearer)):
+    if not data.prompt.strip():raise HTTPException(422,"Empty question")
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if owner!=uid:raise HTTPException(404,"Story unavailable")
+        row=conn.execute("INSERT INTO story_questions(story_id,prompt) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING story_id",(story,data.prompt.strip())).fetchone()
+        if not row:raise HTTPException(409,"Question already exists")
+    return {"ok":True}
+
+@app.put("/stories/{story}/answer")
+def answer_question(story:UUID,data:StoryAnswer,credentials=Depends(bearer)):
+    if not data.answer.strip():raise HTTPException(422,"Empty answer")
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if owner==uid:raise HTTPException(403,"Cannot answer own question")
+        if not conn.execute("SELECT 1 FROM story_questions WHERE story_id=%s FOR UPDATE",(story,)).fetchone():raise HTTPException(404,"Question unavailable")
+        if conn.execute("SELECT count(*) FROM story_answers WHERE story_id=%s AND author_id<>%s",(story,uid)).fetchone()[0]>=200:raise HTTPException(409,"Answer limit")
+        conn.execute("INSERT INTO story_answers(story_id,author_id,answer) VALUES (%s,%s,%s) ON CONFLICT(story_id,author_id) DO UPDATE SET answer=excluded.answer",(story,uid,data.answer.strip()))
     return {"ok":True}
