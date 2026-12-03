@@ -214,3 +214,31 @@ def test_session_maintenance_only_expires_elapsed_sessions(api):
     with main.db() as conn:
         assert conn.execute("SELECT count(*) FROM sessions WHERE user_id=%s",(uid,)).fetchone() == (1,)
     assert api.get("/auth/me",headers=auth(active)).is_success
+
+
+def test_contact_profile_and_music_permissions(api):
+    alice, at=account("music_alice")
+    bob, bt=account("music_bob")
+    _, stranger=account("music_stranger")
+    chat=api.post("/chats",headers=auth(at),json={"username":"music_bob"}).json()["id"]
+    sample=b"ID3"+b"test sample"
+    uploaded=api.post("/profile/music",params={"title":"Test","artist":"Artist"},headers=auth(at),content=sample)
+    assert uploaded.status_code==201,uploaded.text
+    track=uploaded.json()["id"]
+    assert api.get(f"/profile/music/{track}/audio",headers=auth(stranger)).status_code==404
+    assert api.get(f"/profile/music/{track}/audio",headers=auth(bt)).content==sample
+    p=api.get(f"/chats/{chat}/contact",headers=auth(bt)).json()
+    assert p["username"]=="music_alice" and p["tracks"][0]["id"]==track
+    assert api.put(f"/chats/{chat}/contact",headers=auth(bt),json={"alias":"Friend","muted":True}).status_code==200
+    assert api.get(f"/chats/{chat}/contact",headers=auth(bt)).json()["alias"]=="Friend"
+    assert api.get(f"/chats/{chat}/contact",headers=auth(stranger)).status_code==404
+    assert api.post(f"/profile/music/{track}/copy",headers=auth(bt)).status_code==201
+    assert len(api.get("/profile/music",headers=auth(bt)).json())==1
+    assert api.post(f"/chats/{chat}/report",headers=auth(bt),json={"reason":"spam"}).status_code==201
+    assert api.put("/privacy/blocked/music_bob",headers=auth(at),json={}).status_code==200
+    assert api.get(f"/profile/music/{track}/audio",headers=auth(bt)).status_code==404
+    assert api.get(f"/chats/{chat}/contact",headers=auth(bt)).json()["tracks"]==[]
+    assert api.delete(f"/profile/music/{track}",headers=auth(bt)).status_code==200
+    assert len(api.get("/profile/music",headers=auth(at)).json())==1
+    assert api.delete(f"/profile/music/{track}",headers=auth(at)).status_code==200
+    assert api.get("/profile/music",headers=auth(at)).json()==[]
