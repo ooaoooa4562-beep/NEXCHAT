@@ -36,7 +36,6 @@ void main(){
    final fields=find.byType(TextFormField);
    await tester.enterText(fields.at(0),'$user@example.org');
    await tester.enterText(fields.at(1),'QA-only-password-2026!');
-   await tester.testTextInput.receiveAction(TextInputAction.done);
    await tap(find.text('Войти'));
    await waitFor(find.text('Все чаты'),seconds:60);
    await waitFor(find.text('Моя история'));
