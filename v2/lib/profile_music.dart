@@ -17,7 +17,7 @@ class ProfileApi {
  }
  Map<String,String> get headers=>{'Authorization':'Bearer $token','Content-Type':'application/json'};
  Future<dynamic> request(String path,{String method='GET',Map<String,dynamic>? body}) async{
-  final r=await (method=='PUT'?http.put(uri(path),headers:headers,body:jsonEncode(body??{})):method=='POST'?http.post(uri(path),headers:headers,body:jsonEncode(body??{})):method=='DELETE'?http.delete(uri(path),headers:headers):http.get(uri(path),headers:headers)).timeout(const Duration(seconds:30));
+  final r=await (method=='PUT'?http.put(uri(path),headers:headers,body:jsonEncode(body??{})):method=='POST'?http.post(uri(path),headers:headers,body:jsonEncode(body??{})):method=='DELETE'?http.delete(uri(path),headers:headers):http.get(uri(path),headers:headers )).timeout(Duration(seconds:path=='/nex-ai/rewrite'?50:30));
   if(r.statusCode<200||r.statusCode>=300)throw StateError('Ошибка сервера: ${r.statusCode}');
   return jsonDecode(r.body);
  }
