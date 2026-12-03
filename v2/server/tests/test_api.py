@@ -242,3 +242,35 @@ def test_contact_profile_and_music_permissions(api):
     assert len(api.get("/profile/music",headers=auth(at)).json())==1
     assert api.delete(f"/profile/music/{track}",headers=auth(at)).status_code==200
     assert api.get("/profile/music",headers=auth(at)).json()==[]
+
+
+def test_premium_limits_expiration_and_reply_cooldown(api):
+    uid,at=account("premium_alice")
+    _,bt=account("premium_bob")
+    a,b=auth(at),auth(bt)
+    alice,key=device(api,at)
+    bob,bkey=device(api,bt)
+    chat=api.post("/chats",headers=a,json={"username":"premium_bob"}).json()["id"]
+    roster=api.get(f"/chats/{chat}/devices",headers=a).json()
+    path=f"/chats/{chat}/messages"
+    def body(sender,signer,size):
+        box=json.dumps({"v":1,"n":b64(os.urandom(12)),"t":b64(os.urandom(16)),"c":b64(os.urandom(size))})
+        payload=main.canonical({"id":str(uuid4()),"sender":sender["id"],"boxes":{r["id"]:box for r in roster}})
+        return {"body":main.canonical({"v":2,"payload":payload,"sig":signature(signer,["NEXCHAT/message/v2",chat,payload])})}
+    status=api.get("/premium",headers=a).json()
+    assert status["active"] is False and status["price_usd_cents"]==99
+    assert api.post(path,headers=a,json=body(alice,key,3000)).status_code==413
+    incoming=api.post(path,headers=b,json=body(bob,bkey,20)).json()["id"]
+    claim=f"/chats/{chat}/premium/auto-reply"
+    assert api.post(claim,headers=a,json={"message_id":incoming}).status_code==403
+    with main.db() as conn:
+        conn.execute("UPDATE users SET premium_until=now()+interval '1 day' WHERE id=%s",(uid,))
+    assert api.get("/premium",headers=a).json()["text_bytes"]==5600
+    assert api.post(path,headers=a,json=body(alice,key,5600)).status_code==201
+    assert api.post(path,headers=a,json=body(alice,key,5601)).status_code==413
+    assert api.post(claim,headers=a,json={"message_id":incoming}).json()["claimed"] is True
+    assert api.post(claim,headers=a,json={"message_id":incoming}).json()["claimed"] is False
+    with main.db() as conn:
+        conn.execute("UPDATE users SET premium_until=now()-interval '1 second' WHERE id=%s",(uid,))
+    assert api.get("/premium",headers=a).json()["active"] is False
+    assert api.post(path,headers=a,json=body(alice,key,3000)).status_code==413
