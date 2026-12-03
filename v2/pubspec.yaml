@@ -11,5 +11,8 @@ dependencies:
   flutter_secure_storage: 9.2.4
   image_picker: ^1.1.2
   image: ^4.5.4
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
 flutter:
   uses-material-design: true
