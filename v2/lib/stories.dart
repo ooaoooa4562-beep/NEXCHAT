@@ -19,7 +19,7 @@ class StoriesApi {
   return (jsonDecode(r.body) as List).map((x)=>Map<String,dynamic>.from(x as Map)).toList();
  }
  Future<void> publish(String kind,String audience,String caption,List<int> bytes) async {
-  final r=await http.post(api.uri('/stories',{'kind':kind,'audience':audience,'caption':caption}),headers:{'Authorization':'Bearer ${api.token}','Content-Type':'application/octet-stream'},body:bytes).timeout(const Duration(seconds:90));
+  final r=await http.post(api.uri('/stories',{'kind':kind,'audience':audience}),headers:{'Authorization':'Bearer ${api.token}','Content-Type':'application/octet-stream','X-Story-Caption':base64Encode(utf8.encode(caption))},body:bytes).timeout(const Duration(seconds:90));
   if(r.statusCode!=201)throw StateError('Не удалось опубликовать: ${r.statusCode}');
  }
  Future<Uint8List> media(String id) async {
@@ -77,8 +77,7 @@ class _StoryComposerState extends State<StoryComposer>{
   Wrap(spacing:8,children:[ChoiceChip(label:const Text('Текст'),selected:kind=='text',onSelected:busy?null:(_)=>setState((){kind='text';bytes=null;})),ActionChip(label:const Text('Фото'),onPressed:busy?null:()=>pick(false)),ActionChip(label:const Text('Видео'),onPressed:busy?null:()=>pick(true))]),
   TextField(controller:caption,maxLength:500,maxLines:5,decoration:const InputDecoration(labelText:'Текст или подпись')),
   const Text('Кто увидит историю?'),
-  RadioListTile<String>(title:const Text('Только я'),value:'self',groupValue:audience,onChanged:busy?null:(v)=>setState(()=>audience=v!)),
-  RadioListTile<String>(title:const Text('Участники моих чатов'),value:'chats',groupValue:audience,onChanged:busy?null:(v)=>setState(()=>audience=v!)),
+  DropdownButton<String>(value:audience,isExpanded:true,items:const [DropdownMenuItem(value:'self',child:Text('Только я')),DropdownMenuItem(value:'chats',child:Text('Участники моих чатов'))],onChanged:busy?null:(v)=>setState(()=>audience=v!)),
   const Text('История доступна 24 часа. Это публикация, а не E2EE-сообщение. Зрители могут сохранить копию.'),
   if(error!=null)Text(error!),if(busy)const LinearProgressIndicator(),
   FilledButton(onPressed:busy?null:publish,child:const Text('Опубликовать'))
@@ -170,10 +169,11 @@ class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
      final v=VideoPlayerController.file(file);video=v;await v.initialize();
      if(!mounted||g!=generation)return;
      await v.play();
+     v.addListener((){if(mounted&&g==generation&&!busy&&!paused&&v.value.isCompleted){move(1);}});
     }
    }
    if(!mounted||g!=generation)return;
-   await widget.api.action(id,'/view');
+   if(story['kind']!='video'||Platform.isAndroid)await widget.api.action(id,'/view');
    if(!mounted||g!=generation)return;
    setState(()=>busy=false);
    if(story['kind']!='video')schedule();
