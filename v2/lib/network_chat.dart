@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'telegram_account.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -11,7 +12,7 @@ class NetworkHome extends StatefulWidget {
 }
 class _NetworkHomeState extends State<NetworkHome>{
  List<dynamic> chats=[]; Map<String,dynamic>? selected; String? error; Timer? timer;
- bool loading=false;
+ bool loading=false, telegram=false;
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
  @override void initState(){super.initState();refresh();timer=Timer.periodic(const Duration(seconds:10),(_)=>refresh());}
  @override void dispose(){timer?.cancel();super.dispose();}
@@ -27,7 +28,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  }
  void open(Map<String,dynamic> chat){if(MediaQuery.sizeOf(context).width>=720){setState(()=>selected=chat);}else{Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(chat:chat,token:widget.token,uid:widget.profile['id'].toString())));}}
  Widget list()=>Column(children:[if(error!=null)TextButton(onPressed:refresh,child:Text(error!)),Expanded(child:RefreshIndicator(onRefresh:refresh,child:ListView(children:[for(final c in chats)ListTile(leading:const CircleAvatar(child:Icon(Icons.person)),title:Text(c['title'].toString()),onTap:()=>open(Map<String,dynamic>.from(c)))])))]);
- @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('NEXCHAT'),actions:[IconButton(onPressed:widget.toggle,icon:const Icon(Icons.brightness_6)),IconButton(onPressed:widget.logout,icon:const Icon(Icons.logout))]),body:MediaQuery.sizeOf(context).width>=720?Row(children:[SizedBox(width:320,child:list()),const VerticalDivider(width:1),Expanded(child:selected==null?const Center(child:Text('Выберите чат')):LiveChat(key:ValueKey(selected!['id']),chat:selected!,token:widget.token,uid:widget.profile['id'].toString(),embedded:true))]):list(),floatingActionButton:FloatingActionButton(onPressed:add,child:const Icon(Icons.edit)));
+ @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:PopupMenuButton<bool>(onSelected:(v)=>setState(()=>telegram=v),itemBuilder:(_)=>const [PopupMenuItem(value:false,child:Text('NEX аккаунт')),PopupMenuItem(value:true,child:Text('Telegram аккаунт'))],child:Row(mainAxisSize:MainAxisSize.min,children:[Text(telegram?'Telegram':'NEXCHAT'),const Icon(Icons.arrow_drop_down)])),actions:[IconButton(onPressed:widget.toggle,icon:const Icon(Icons.brightness_6)),IconButton(onPressed:widget.logout,icon:const Icon(Icons.logout))]),body:telegram?const TelegramAccount():MediaQuery.sizeOf(context).width>=720?Row(children:[SizedBox(width:320,child:list()),const VerticalDivider(width:1),Expanded(child:selected==null?const Center(child:Text('Выберите чат')):LiveChat(key:ValueKey(selected!['id']),chat:selected!,token:widget.token,uid:widget.profile['id'].toString(),embedded:true))]):list(),floatingActionButton:telegram?null:FloatingActionButton(onPressed:add,child:const Icon(Icons.edit)));
 }
 class LiveChat extends StatefulWidget{
  final Map<String,dynamic> chat;final String token,uid;final bool embedded;
