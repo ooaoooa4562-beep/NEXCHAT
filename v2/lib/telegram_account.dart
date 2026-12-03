@@ -10,6 +10,7 @@ import 'secure_store.dart';
 import 'telegram_native.dart';
 import 'nex_browser.dart';
 import 'nex_ai.dart';
+import 'nex_dictation.dart';
 import 'profile_music.dart';
 import 'package:video_player/video_player.dart';
 
@@ -233,6 +234,15 @@ class _TelegramAccountState extends State<TelegramAccount> {
       await markRead(fetched.where((m)=>m['is_outgoing']!=true).map((m)=>m['id']).whereType<int>().toList());
     }catch(e){report(e);}
     finally{if(mounted&&version==historyVersion)setState(()=>loadingHistory=false);}
+  }
+  Future<void> dictate() async {
+    final id=selected,original=composer.value;
+    if(id==null||busy)return;
+    final words=await openDictation(context);
+    if(!mounted||id!=selected||words==null||busy||composer.text!=original.text)return;
+    final next=insertDictation(original,words);
+    if(next.text.length>4096){report(const TelegramError(400,'Результат превышает 4096 символов.'));return;}
+    composer.value=next;
   }
   Future<void> editWithAi() async {
     final api=widget.ai,id=selected,original=composer.text;
@@ -459,7 +469,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
       if(loadingHistory)const LinearProgressIndicator(),
       SafeArea(top:false,child:Row(children:[
         IconButton(onPressed:busy?null:attachment,icon:const Icon(Icons.attach_file)),
-        Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:Theme.of(context).colorScheme.surfaceContainerHighest,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[NexAiButton(onPressed:busy||widget.ai==null?null:editWithAi),Expanded(child:TextField(controller:composer,enabled:!busy,minLines:1,maxLines:5,decoration:const InputDecoration(hintText:'Сообщение',border:InputBorder.none,contentPadding:EdgeInsets.symmetric(vertical:14,horizontal:4))))]))),
+        Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:Theme.of(context).colorScheme.surfaceContainerHighest,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[NexAiButton(onPressed:busy||widget.ai==null?null:editWithAi),Expanded(child:TextField(controller:composer,enabled:!busy,minLines:1,maxLines:5,decoration:const InputDecoration(hintText:'Сообщение',border:InputBorder.none,contentPadding:EdgeInsets.symmetric(vertical:14,horizontal:4)))),NexDictationButton(onPressed:busy?null:dictate)]))),
         Padding(padding:const EdgeInsets.symmetric(horizontal:6),child:IconButton.filled(onPressed:busy?null:sendText,icon:const Icon(Icons.send))),
       ])),
     ]);
