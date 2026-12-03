@@ -340,3 +340,34 @@ def test_stories_visibility_expiry_reactions_and_owner_controls(api):
     with main.db() as conn:
         assert conn.execute("SELECT count(*) FROM stories WHERE id=%s",(shared,)).fetchone()[0]==0
     assert api.delete(f"/stories/{private}",headers=a).status_code==200
+
+
+def test_close_friends_status_and_story_polls(api):
+    aid,at=account("close_alice")
+    bid,bt=account("close_bob")
+    cid,ct=account("close_charlie")
+    a,b,c=auth(at),auth(bt),auth(ct)
+    assert api.post("/chats",headers=a,json={"username":"close_bob"}).status_code==200
+    assert api.post("/chats",headers=a,json={"username":"close_charlie"}).status_code==200
+    assert api.get("/profile/status",headers=a).json()["nex_id"]==aid
+    assert api.put("/profile/status",headers=a,json={"emoji":"🔥"}).status_code==200
+    assert api.get("/profile/status",headers=a).json()["emoji"]=="🔥"
+    assert api.put("/stories/close-friends",headers=a,json={"ids":[aid]}).status_code==422
+    assert api.put("/stories/close-friends",headers=a,json={"ids":[bid]}).status_code==200
+    r=api.post("/stories",headers={**a,"X-Story-Caption":b64(b"Hello")},params={"kind":"text","audience":"close"},content=b"")
+    assert r.status_code==201,r.text
+    story=r.json()["id"]
+    assert [s["id"] for s in api.get("/stories",headers=b).json()]==[story]
+    assert api.get("/stories",headers=c).json()==[]
+    path=f"/stories/{story}"
+    data={"question":"Choose","options":["A","B"]}
+    assert api.put(path+"/poll",headers=b,json=data).status_code==404
+    assert api.put(path+"/poll",headers=a,json=data).status_code==200
+    assert api.get(path+"/poll",headers=c).status_code==404
+    assert api.get(path+"/poll",headers=b).json()["poll"]["counts"] is None
+    assert api.put(path+"/vote",headers=b,json={"choice":3}).status_code==422
+    assert api.put(path+"/vote",headers=b,json={"choice":0}).status_code==200
+    assert api.put(path+"/vote",headers=b,json={"choice":1}).status_code==200
+    assert api.get(path+"/poll",headers=a).json()["poll"]["counts"]==[0,1]
+    assert api.put("/stories/close-friends",headers=a,json={"ids":[]}).status_code==200
+    assert api.get(path+"/poll",headers=b).status_code==404
