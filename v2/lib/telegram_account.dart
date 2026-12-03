@@ -68,8 +68,13 @@ class _TelegramAccountState extends State<TelegramAccount> {
       final c=TelegramNative.instance.open();
       client=c;
       subscription=c.updates.listen(update);
+      await call('setLogVerbosityLevel',{'new_verbosity_level':0});
       await call('getOption',{'name':'version'});
-    }catch(e){report(e);}
+    }catch(e){
+      final c=client;
+      if(c!=null){await subscription?.cancel();c.close();_closing[widget.uid]=c.closed.future;client=null;}
+      report(e);
+    }
     finally{if(mounted)setState(()=>starting=false);}
   }
   void update(J data){
