@@ -13,6 +13,12 @@ class ChatPrefs extends ChangeNotifier {
   bool three=false,saver=false;
   bool compact=false,bold=false,frameMetrics=false,diagnosticLogging=false,experimental=false;
   bool cameraCapture=false;
+  bool doneBlue=true,doneCircle=true,newVoice=true,voiceNoise=false;
+  int videoResolution=480,cameraResolution=720,videoFps=30,videoBitrate=1200000;
+  int get captureResolution=>videoResolution<cameraResolution?videoResolution:cameraResolution;
+  int get captureFps=>experimental?videoFps:30;
+  int get captureBitrate=>experimental?videoBitrate:1200000;
+  int get captureHeight=>experimental?captureResolution:480;
   final List<String> diagnosticEvents=[];
   void recordDiagnostic(String code){
     if(!diagnosticLogging||!const {'chats.ok','chats.error','config.ok','config.error','cache.clear','camera.test'}.contains(code))return;
@@ -37,6 +43,11 @@ class ChatPrefs extends ChangeNotifier {
     three=m['three']==true;saver=m['saver']==true;
     compact=m['compact']==true;bold=m['bold']==true;frameMetrics=m['frameMetrics']==true;
     diagnosticLogging=m['diagnosticLogging']==true;experimental=m['experimental']==true;cameraCapture=m['cameraCapture']==true;
+    doneBlue=m['doneBlue']!=false;doneCircle=m['doneCircle']!=false;newVoice=m['newVoice']!=false;voiceNoise=m['voiceNoise']==true;
+    videoResolution=const [480,720,1080].contains(m['videoResolution'])?m['videoResolution'] as int:480;
+    cameraResolution=const [480,720,1080].contains(m['cameraResolution'])?m['cameraResolution'] as int:720;
+    videoFps=m['videoFps']==60?60:30;
+    videoBitrate=const [600000,1200000,2000000,4000000].contains(m['videoBitrate'])?m['videoBitrate'] as int:1200000;
     swipe=m['swipe'] as String? ??'pin';wallpaper=m['wallpaper'] as String?;
     folders=(m['folders'] as Map? ??{}).map((k,v)=>MapEntry(k.toString(),List<String>.from(v as List)));
     pinned=Set<String>.from(m['pinned']??[]);archived=Set<String>.from(m['archived']??[]);
@@ -44,7 +55,7 @@ class ChatPrefs extends ChangeNotifier {
   }
   Future<void> save() async {
     notifyListeners();
-    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'three':three,'saver':saver,'compact':compact,'bold':bold,'frameMetrics':frameMetrics,'diagnosticLogging':diagnosticLogging,'experimental':experimental,'cameraCapture':cameraCapture,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
+    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'three':three,'saver':saver,'compact':compact,'bold':bold,'frameMetrics':frameMetrics,'diagnosticLogging':diagnosticLogging,'experimental':experimental,'cameraCapture':cameraCapture,'doneBlue':doneBlue,'doneCircle':doneCircle,'newVoice':newVoice,'voiceNoise':voiceNoise,'videoResolution':videoResolution,'cameraResolution':cameraResolution,'videoFps':videoFps,'videoBitrate':videoBitrate,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
   }
   Color get accent=>Color(colors[color]);
   BoxDecoration background()=>BoxDecoration(color:Color(backgrounds[wall]),image:wallpaper==null?null:DecorationImage(image:MemoryImage(base64Decode(wallpaper!)),fit:BoxFit.cover));
