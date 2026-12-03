@@ -76,7 +76,7 @@ async def protect(request: Request, call_next):
         chunks = []
         async for chunk in request.stream():
             size += len(chunk)
-            if size > 65536:
+            if size > (130000 if request.method == 'POST' and re.fullmatch(r'/chats/[0-9a-fA-F-]{36}/messages',request.url.path) else 65536):
                 return JSONResponse({"detail":"Request too large"},status_code=413)
             chunks.append(chunk)
         request._body = b"".join(chunks)
@@ -166,7 +166,7 @@ def member(conn, uid, chat):
 class Direct(BaseModel):
     username: str = Field(pattern=r"^[a-z0-9_]{3,32}$")
 class Message(BaseModel):
-    body: str = Field(min_length=1,max_length=48000)
+    body: str = Field(min_length=1,max_length=96000)
 @app.post("/chats")
 def direct(data:Direct, credentials=Depends(bearer)):
     with db() as conn:
@@ -276,7 +276,7 @@ def store_message(chat, envelope, token, attachment=None):
             lock_devices(conn,owner)
         device=bound_device(conn,token,uid)
         roster=active_roster(conn,chat)
-        mid=validate_multi(envelope,chat,device,roster)
+        mid=validate_multi(envelope,chat,device,roster, max_plain=5600 if premium_active(conn,uid) else 2800)
         row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id,expires_at) VALUES (%s,%s,%s,%s,%s,(SELECT CASE WHEN auto_delete_seconds>0 THEN now()+auto_delete_seconds*interval '1 second' END FROM chats WHERE id=%s)) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,envelope,device["id"],mid,chat)).fetchone()
         if not row: raise HTTPException(409,"Duplicate encrypted message")
         if attachment is not None:
@@ -680,7 +680,7 @@ def chat_devices(chat:UUID,credentials=Depends(bearer)):
         bound_device(conn,token,uid)
         return active_roster(conn,chat)
 
-def validate_multi(body,chat,device,roster):
+def validate_multi(body,chat,device,roster,max_plain=2800):
     try:
         outer=json.loads(body)
         if type(outer) is not dict or set(outer)!={"v","payload","sig"} or type(outer["v"]) is not int or outer["v"]!=2 or not isinstance(outer["payload"],str): raise ValueError()
@@ -693,6 +693,7 @@ def validate_multi(body,chat,device,roster):
         for box in p["boxes"].values():
             if not isinstance(box,str): raise ValueError()
             validate_envelope(box)
+            if len(base64.b64decode(json.loads(box)['c'],validate=True))>max_plain: raise HTTPException(413,'Message exceeds plan limit')
         verify_sig(device["signing_key"],outer["sig"],["NEXCHAT/message/v2",str(chat),outer["payload"]])
         return mid
     except (ValueError,TypeError,KeyError,AttributeError):
@@ -846,3 +847,35 @@ def set_auto_delete(chat:UUID,data:AutoDelete,credentials=Depends(bearer)):
         if blocked(conn,uid,peer): raise HTTPException(403,"Chat unavailable")
         conn.execute("UPDATE chats SET auto_delete_seconds=%s WHERE id=%s",(data.seconds,chat))
     return {"ok":True}
+
+
+# Paid entitlements are issued by a trusted billing integration, never the client.
+def premium_active(conn,uid):
+    return bool(conn.execute("SELECT premium_until>now() FROM users WHERE id=%s",(uid,)).fetchone()[0])
+
+@app.get("/premium")
+def premium_status(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("SELECT premium_until,coalesce(premium_until>now(),false) FROM users WHERE id=%s",(uid,)).fetchone()
+        return {"active":row[1],"until":row[0],"price_usd_cents":99,"period":"month","billing_available":False,"text_bytes":5600 if row[1] else 2800}
+
+class AutoReplyClaim(BaseModel):
+    message_id: UUID
+
+@app.post("/chats/{chat}/premium/auto-reply")
+def claim_auto_reply(chat:UUID,data:AutoReplyClaim,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        member(conn,uid,chat)
+        bound_device(conn,credentials.credentials,uid)
+        if not premium_active(conn,uid): raise HTTPException(403,"Premium required")
+        peer=contact_peer(conn,uid,chat)
+        if blocked(conn,uid,peer): raise HTTPException(403,"Chat unavailable")
+        if not conn.execute("""SELECT 1 FROM messages WHERE id=%s AND chat_id=%s AND sender_id=%s
+           AND removed_at IS NULL AND (expires_at IS NULL OR expires_at>now()) AND created_at>now()-interval '2 minutes'""",(data.message_id,chat,peer)).fetchone():
+            return {"claimed":False}
+        row=conn.execute("""INSERT INTO premium_auto_reply(user_id,chat_id,last_reply_at) VALUES (%s,%s,now())
+             ON CONFLICT(user_id,chat_id) DO UPDATE SET last_reply_at=now()
+             WHERE premium_auto_reply.last_reply_at<now()-interval '24 hours' RETURNING user_id""",(uid,chat)).fetchone()
+        return {"claimed":bool(row)}
