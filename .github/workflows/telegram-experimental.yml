@@ -1,67 +1,105 @@
-name: NEXCHAT Telegram experimental APK
+name: NEXCHAT Telegram native builds
 on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  TD_COMMIT: bc9c263e2bfee06aaab41e82db51a103376030bc
+  OPENSSL_TAG: openssl-3.5.4
+  NDK_VERSION: 28.2.13676358
 jobs:
-  android-tdlib:
+  td-android:
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - name: Validate application credentials
-        env:
-          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        run: |
-          [[ "$TG_API_ID" =~ ^[1-9][0-9]*$ ]] && [[ "$TG_API_HASH" =~ ^[a-fA-F0-9]{32}$ ]] || {
-            echo "Configure TELEGRAM_API_ID and TELEGRAM_API_HASH repository secrets first."
-            exit 1
-          }
-      - uses: subosito/flutter-action@v2
+      - uses: actions/cache@v4
+        id: native
         with:
-          channel: stable
-      - name: Build pinned upstream TDLib JSON library
+          path: td-output
+          key: td-android-v2-${{ env.TD_COMMIT }}-${{ env.OPENSSL_TAG }}-${{ env.NDK_VERSION }}-${{ matrix.abi }}
+      - name: Cross-compile the official TDLib JSON ABI
+        if: steps.native.outputs.cache-hit != 'true'
         env:
-          TD_COMMIT: bc9c263e2bfee06aaab41e82db51a103376030bc
-          NDK_VERSION: 28.2.13676358
+          ABI: ${{ matrix.abi }}
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y gperf php-cli ninja-build build-essential libssl-dev zlib1g-dev perl wget
-          sdkmanager "ndk;$NDK_VERSION" "cmake;3.22.1" "platforms;android-34"
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y gperf php-cli ninja-build libssl-dev zlib1g-dev
+          sdkmanager "ndk;$NDK_VERSION" "cmake;3.22.1"
           git init "$RUNNER_TEMP/td"
-          git -C "$RUNNER_TEMP/td" remote add origin https://github.com/tdlib/td.git
-          git -C "$RUNNER_TEMP/td" fetch --depth 1 origin "$TD_COMMIT"
+          git -C "$RUNNER_TEMP/td" fetch --depth 1 https://github.com/tdlib/td.git "$TD_COMMIT"
           git -C "$RUNNER_TEMP/td" checkout --detach FETCH_HEAD
           cd "$RUNNER_TEMP/td/example/android"
-          # Android NDK 28 requires API 21 or later.
-          sed -i 's/-DANDROID_PLATFORM=android-16/-DANDROID_PLATFORM=android-23/g' build-tdlib.sh
-          ./build-openssl.sh "$ANDROID_HOME" "$NDK_VERSION" "$RUNNER_TEMP/openssl" openssl-3.5.4
+          sed -i "s/for ABI in arm64-v8a armeabi-v7a x86_64 x86 ;/for ABI in $ABI ;/" build-{tdlib,openssl}.sh
+          sed -i 's/ANDROID_PLATFORM=android-16/ANDROID_PLATFORM=android-24/g;s/CMAKE_BUILD_TYPE=RelWithDebInfo/CMAKE_BUILD_TYPE=Release/g' build-tdlib.sh
+          ./build-openssl.sh "$ANDROID_HOME" "$NDK_VERSION" "$RUNNER_TEMP/openssl" "$OPENSSL_TAG"
           ./build-tdlib.sh "$ANDROID_HOME" "$NDK_VERSION" "$RUNNER_TEMP/openssl" c++_static JSON
+          install -Dm644 "tdlib/libs/$ABI/libtdjson.so" "$GITHUB_WORKSPACE/td-output/$ABI/libtdjson.so"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tdjson-${{ matrix.abi }}
+          path: td-output/
+          if-no-files-found: error
+
+  telegram-apk:
+    needs: td-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tdjson-*
+          path: td-download/
+      - name: Install native libraries
+        run: |
           for abi in arm64-v8a armeabi-v7a x86_64; do
-            dest="$GITHUB_WORKSPACE/v2/android/app/src/main/jniLibs/$abi"
-            mkdir -p "$dest"
-            install -m 644 "tdlib/libs/$abi/libtdjson.so" "$dest/libtdjson.so"
+            install -Dm644 td-download/tdjson-$abi/$abi/libtdjson.so v2/android/app/src/main/jniLibs/$abi/libtdjson.so
           done
-      - name: Analyze and build experimental APK
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          cache: true
+      - name: Package and verify native APK
         working-directory: v2
         env:
           TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: |
+          [[ "$TG_API_ID" =~ ^[1-9][0-9]*$ && "$TG_API_HASH" =~ ^[a-fA-F0-9]{32}$ ]]
           flutter pub get
-          flutter analyze --no-fatal-infos --no-fatal-warnings
-          flutter test
+          flutter analyze
+          flutter test test
           flutter build apk --debug --dart-define=TELEGRAM_API_ID="$TG_API_ID" --dart-define=TELEGRAM_API_HASH="$TG_API_HASH"
           python - <<'PY'
-          import zipfile
-          with zipfile.ZipFile('build/app/outputs/flutter-apk/app-debug.apk') as z:
+          from zipfile import ZipFile
+          with ZipFile('build/app/outputs/flutter-apk/app-debug.apk') as apk:
               for abi in ('arm64-v8a','armeabi-v7a','x86_64'):
-                  assert f'lib/{abi}/libtdjson.so' in z.namelist(), abi
+                  assert apk.getinfo(f'lib/{abi}/libtdjson.so').file_size > 0
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: nexchat-telegram-experimental
+          name: nexchat-telegram-apk
           path: v2/build/app/outputs/flutter-apk/app-debug.apk
-          retention-days: 3
+          if-no-files-found: error
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          working-directory: v2
+          script: flutter test integration_test/tdlib_test.dart -d emulator-5554
