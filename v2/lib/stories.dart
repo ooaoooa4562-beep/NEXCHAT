@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:video_player/video_player.dart';
 import 'attachments.dart';
 import 'profile_music.dart';
+import 'social_extras.dart';
 
 class StoriesApi {
  final ProfileApi api;
@@ -77,7 +78,8 @@ class _StoryComposerState extends State<StoryComposer>{
   Wrap(spacing:8,children:[ChoiceChip(label:const Text('Текст'),selected:kind=='text',onSelected:busy?null:(_)=>setState((){kind='text';bytes=null;})),ActionChip(label:const Text('Фото'),onPressed:busy?null:()=>pick(false)),ActionChip(label:const Text('Видео'),onPressed:busy?null:()=>pick(true))]),
   TextField(controller:caption,maxLength:500,maxLines:5,decoration:const InputDecoration(labelText:'Текст или подпись')),
   const Text('Кто увидит историю?'),
-  DropdownButton<String>(value:audience,isExpanded:true,items:const [DropdownMenuItem(value:'self',child:Text('Только я')),DropdownMenuItem(value:'chats',child:Text('Участники моих чатов'))],onChanged:busy?null:(v)=>setState(()=>audience=v!)),
+  DropdownButton<String>(value:audience,isExpanded:true,items:const [DropdownMenuItem(value:'self',child:Text('Только я')),DropdownMenuItem(value:'chats',child:Text('Участники моих чатов')),DropdownMenuItem(value:'close',child:Text('Близкие друзья'))],onChanged:busy?null:(v)=>setState(()=>audience=v!)),
+  if(audience=='close')TextButton(onPressed:busy?null:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>CloseFriendsScreen(api:widget.api.api))),child:const Text('Выбрать близких друзей')),
   const Text('История доступна 24 часа. Это публикация, а не E2EE-сообщение. Зрители могут сохранить копию.'),
   if(error!=null)Text(error!),if(busy)const LinearProgressIndicator(),
   FilledButton(onPressed:busy?null:publish,child:const Text('Опубликовать'))
@@ -191,6 +193,10 @@ class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
   catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Реакция не отправлена')));}
   finally{if(mounted&&!paused&&story['kind']!='video')schedule();}
  }
+ Future<void> polls()async{
+  timer?.cancel();if(video!=null)await video!.pause();if(!mounted)return;setState(()=>paused=true);
+  await showModalBottomSheet(context:context,isScrollControlled:true,builder:(_)=>StoryPollPanel(api:widget.api.api,id:id,own:story['own']==true));
+ }
  Future<void> viewers()async{
   timer?.cancel();
   try{final d=await widget.api.action(id,'/views',method:'GET') as Map;if(!mounted)return;await showModalBottomSheet(context:context,builder:(_)=>SafeArea(child:ListView(children:[ListTile(title:Text('Просмотров: ${d['count']}')),for(final v in d['viewers'] as List)ListTile(title:Text('@${v['username']}'),trailing:Text(v['reaction']?.toString()??''))])));}
@@ -218,6 +224,7 @@ class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
  Positioned(right:0,top:0,bottom:0,width:48,child:GestureDetector(behavior:HitTestBehavior.translucent,onTap:()=>move(1)))
  ])),
  if(!busy&&error==null&&story['kind']!='text')Padding(padding:const EdgeInsets.all(12),child:Text(story['caption'].toString(),style:const TextStyle(color:Colors.white))),
+ if(!busy&&error==null)TextButton.icon(onPressed:polls,icon:const Icon(Icons.poll_outlined),label:const Text('Опрос')),
  if(!busy&&error==null&&story['own']==true)TextButton.icon(onPressed:viewers,icon:const Icon(Icons.visibility),label:const Text('Просмотры')),
  if(!busy&&error==null&&story['own']!=true)Wrap(children:[for(final emoji in const ['❤️','🔥','👍','😂','😍'])TextButton(onPressed:()=>react(emoji),child:Text(emoji,style:TextStyle(fontSize:24,backgroundColor:reaction==emoji?Colors.white30:null)))]),
  Row(mainAxisAlignment:MainAxisAlignment.spaceBetween,children:[IconButton(onPressed:busy||index==0?null:()=>move(-1),icon:const Icon(Icons.chevron_left,color:Colors.white)),IconButton(onPressed:busy?null:()=>move(1),icon:const Icon(Icons.chevron_right,color:Colors.white))])
