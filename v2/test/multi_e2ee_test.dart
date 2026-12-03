@@ -12,7 +12,7 @@ class TestIdentity extends NexE2ee {
 }
 class TestDevice extends MultiE2ee {
  final SimpleKeyPair sigPair;
- TestDevice(super.core,this.sigPair):super('https://example.invalid','test');
+ TestDevice(NexE2ee core,this.sigPair):super(core,'https://example.invalid','test');
  @override Future<SimpleKeyPair> signing() async=>sigPair;
 }
 Future<TestDevice> makeDevice(String uid,String id) async{
@@ -26,7 +26,7 @@ void main(){
  TestWidgetsFlutterBinding.ensureInitialized();
  setUp(()=>FlutterSecureStorage.setMockInitialValues({}));
  test('All verified devices get individual signed ciphertext; later devices cannot read earlier messages',()async{
-  final a=await makeDevice('alice','a1'),a2=await makeDevice('alice','a2'),b=await makeDevice('bob','b1'),late=await makeDevice('bob','b2');
+  final a=await makeDevice('alice','a1'),a2=await makeDevice('alice','a2'),b=await makeDevice('bob','b1'),newDevice=await makeDevice('bob','b2');
   final rows=[await entry(a),await entry(a2),await entry(b)];
   for(final d in [a,a2,b]){await d.trust('chat',rows);}
   final envelope=await a.encrypt('Привет 👋','chat',rows);
@@ -36,13 +36,13 @@ void main(){
   final sig=base64Decode(outer['sig'] as String);sig[0]^=1;outer['sig']=base64Encode(sig);
   await expectLater(b.decrypt(jsonEncode(outer),'chat','alice',rows),throwsA(anything));
   await expectLater(b.decrypt(envelope,'chat','bob',rows),throwsA(anything));
-  final changed=[...rows,await entry(late)];
+  final changed=[...rows,await entry(newDevice)];
   expect(await a.trusted('chat',changed),isFalse);
   await expectLater(a.encrypt('not allowed','chat',changed),throwsA(anything));
-  for(final d in [a,a2,b,late]){await d.trust('chat',changed);}
-  await expectLater(late.decrypt(envelope,'chat','alice',changed),throwsA(anything));
-  final revoked=[await entry(a),await entry(b),await entry(late)];
-  for(final d in [a,b,late]){await d.trust('chat',revoked);}
+  for(final d in [a,a2,b,newDevice]){await d.trust('chat',changed);}
+  await expectLater(newDevice.decrypt(envelope,'chat','alice',changed),throwsA(anything));
+  final revoked=[await entry(a),await entry(b),await entry(newDevice)];
+  for(final d in [a,b,newDevice]){await d.trust('chat',revoked);}
   final next=await a.encrypt('new','chat',revoked);
   expect(await b.decrypt(next,'chat','alice',revoked),'new');
   await expectLater(a2.decrypt(next,'chat','alice',revoked),throwsA(anything));
