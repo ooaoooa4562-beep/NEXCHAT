@@ -7,6 +7,7 @@ import 'local_lock.dart';
 import 'chat_preferences.dart';
 import 'privacy_settings.dart';
 import 'profile_music.dart';
+import 'debug_menu.dart';
 
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
@@ -14,7 +15,8 @@ class AccountSettings extends StatefulWidget {
   final ChatPrefs prefs;
   final List<dynamic> chats;
   final VoidCallback toggleTheme;
-  const AccountSettings({super.key,required this.profile,required this.token,required this.base,required this.prefs,required this.chats,required this.toggleTheme});
+  final Future<void> Function() reloadChats,clearChats,addContact;
+  const AccountSettings({super.key,required this.profile,required this.token,required this.base,required this.prefs,required this.chats,required this.toggleTheme,required this.reloadChats,required this.clearChats,required this.addContact});
   @override State<AccountSettings> createState()=>_AccountSettingsState();
 }
 class _AccountSettingsState extends State<AccountSettings> {
@@ -81,6 +83,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     catch(e){if(mounted)setState(()=>error=e.toString());}
     finally{if(mounted)setState(()=>busy=false);}
   }
+  Future<void> openDebug() async {if(busy)return;await Navigator.push(context,MaterialPageRoute(builder:(_)=>DebugMenu(prefs:widget.prefs,base:widget.base,reloadChats:widget.reloadChats,clearChats:widget.clearChats,addContact:widget.addContact)));if(mounted)setState((){});}
   @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Настройки NEXCHAT')),body:ListView(padding:const EdgeInsets.all(20),children:[
     Center(child:CircleAvatar(radius:48,backgroundImage:avatar==null?null:MemoryImage(base64Decode(avatar!)),child:avatar==null?const Icon(Icons.person,size:48):null)),
     Center(child:TextButton(onPressed:busy?null:pick,child:const Text('Выбрать фотографию'))),
@@ -100,5 +103,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     ListTile(leading:const Icon(Icons.pin_outlined),title:const Text('Код-пароль приложения'),subtitle:const Text('Локальная блокировка'),onTap:busy?null:()=>configurePin(context,profile['id'].toString())),
     if(error!=null)Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
     if(busy)const LinearProgressIndicator(),
+    if(widget.prefs.experimental)Card(child:ListTile(leading:const Icon(Icons.science_outlined),title:const Text('Экспериментальные настройки'),subtitle:const Text('Меню отладки'),onTap:openDebug)),
+    VersionFooter(onDebug:openDebug),
   ]));
 }
