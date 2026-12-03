@@ -69,7 +69,7 @@ async def protect(request: Request, call_next):
     auth = request.url.path in ("/auth/login", "/auth/register", "/auth/verify", "/auth/resend")
     if not allowed(("http", ip, auth), 10 if auth else 180, 60):
         return JSONResponse({"detail":"Too many requests"}, status_code=429, headers={"Retry-After":"60"})
-    upload = request.method == "POST" and re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments", request.url.path)
+    upload = request.method == "POST" and (request.url.path == "/profile/music" or re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments", request.url.path))
     if request.method in ("POST","PUT","PATCH") and not upload:
         size = 0
         chunks = []
@@ -696,3 +696,133 @@ def validate_multi(body,chat,device,roster):
         return mid
     except (ValueError,TypeError,KeyError,AttributeError):
         raise HTTPException(422,"Invalid device envelope")
+
+
+# Profile audio is deliberately shared profile content, not private chat media.
+MAX_PROFILE_AUDIO = 8 * 1024 * 1024
+
+def contact_peer(conn, uid, chat):
+    member(conn, uid, chat)
+    row = conn.execute("SELECT user_id FROM chat_members WHERE chat_id=%s AND user_id<>%s", (chat,uid)).fetchall()
+    if len(row)!=1: raise HTTPException(404,"Contact not found")
+    return row[0][0]
+
+def music_access(conn, viewer, owner):
+    if viewer == owner: return
+    if blocked(conn,viewer,owner) or not conn.execute("""
+        SELECT 1 FROM chat_members a JOIN chat_members b ON a.chat_id=b.chat_id
+        WHERE a.user_id=%s AND b.user_id=%s LIMIT 1
+    """,(viewer,owner)).fetchone():
+        raise HTTPException(404,"Profile unavailable")
+
+def profile_tracks(conn, owner):
+    with conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute("SELECT id,title,artist,octet_length(audio) AS size FROM profile_tracks WHERE user_id=%s ORDER BY created_at,id",(owner,)).fetchall()
+
+@app.get("/chats/{chat}/contact")
+def contact_profile(chat:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        peer=contact_peer(conn,uid,chat)
+        denied=blocked(conn,uid,peer)
+        with conn.cursor(row_factory=dict_row) as cur:
+            p=cur.execute("""SELECT id,username,first_name,last_name,
+                CASE WHEN avatar_visibility IN ('all','chats') THEN avatar END AS avatar,
+                CASE WHEN bio_visibility IN ('all','chats') THEN bio END AS bio
+                FROM users WHERE id=%s""",(peer,)).fetchone()
+        if denied: p.update(avatar=None,bio=None)
+        pref=conn.execute("SELECT alias,muted,hide_copy FROM contact_preferences WHERE owner_id=%s AND peer_id=%s",(uid,peer)).fetchone()
+        p.update(alias=pref[0] if pref else "",muted=pref[1] if pref else False,hide_copy=pref[2] if pref else False,
+          blocked=bool(conn.execute("SELECT 1 FROM blocked_users WHERE owner_id=%s AND target_id=%s",(uid,peer)).fetchone()),
+          tracks=[] if denied else profile_tracks(conn,peer))
+        return p
+
+class ContactPreferences(BaseModel):
+    alias: str = Field(default="",max_length=80)
+    muted: bool = False
+    hide_copy: bool = False
+
+@app.put("/chats/{chat}/contact")
+def set_contact(chat:UUID,data:ContactPreferences,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        peer=contact_peer(conn,uid,chat)
+        conn.execute("""INSERT INTO contact_preferences(owner_id,peer_id,alias,muted,hide_copy)
+            VALUES (%s,%s,%s,%s,%s) ON CONFLICT(owner_id,peer_id) DO UPDATE
+            SET alias=excluded.alias,muted=excluded.muted,hide_copy=excluded.hide_copy""",
+            (uid,peer,data.alias.strip(),data.muted,data.hide_copy))
+    return {"ok":True}
+
+@app.get("/profile/music")
+def own_music(credentials=Depends(bearer)):
+    with db() as conn:
+        return profile_tracks(conn,identify(conn,credentials.credentials))
+
+def add_track(conn, uid, title, artist, audio):
+    lock_devices(conn,uid)
+    if conn.execute("SELECT count(*) FROM profile_tracks WHERE user_id=%s",(uid,)).fetchone()[0]>=5:
+        raise HTTPException(409,"Maximum five profile tracks")
+    return conn.execute("INSERT INTO profile_tracks(user_id,title,artist,audio) VALUES (%s,%s,%s,%s) RETURNING id",
+        (uid,title.strip(),artist.strip(),audio)).fetchone()[0]
+
+@app.post("/profile/music",status_code=201)
+async def upload_profile_music(request:Request,title:str,artist:str="",credentials=Depends(bearer)):
+    if not 1<=len(title.strip())<=120 or len(artist)>120: raise HTTPException(422,"Invalid track metadata")
+    token=credentials.credentials
+    def check():
+        with db() as conn:
+            uid=identify(conn,token)
+            if not allowed(("music-upload",str(uid)),8,3600): raise HTTPException(429,"Upload limit")
+    await asyncio.to_thread(check)
+    buf=bytearray()
+    async for chunk in request.stream():
+        if len(buf)+len(chunk)>MAX_PROFILE_AUDIO: raise HTTPException(413,"Track too large")
+        buf.extend(chunk)
+    if len(buf)<4 or not (buf[:3]==b"ID3" or (buf[0]==255 and buf[1]&224==224)):
+        raise HTTPException(422,"MP3 required")
+    def persist():
+        with db() as conn:
+            uid=identify(conn,token)
+            return str(add_track(conn,uid,title,artist,bytes(buf)))
+    return {"id":await asyncio.to_thread(persist)}
+
+@app.get("/profile/music/{track}/audio")
+def get_track(track:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("SELECT user_id FROM profile_tracks WHERE id=%s",(track,)).fetchone()
+        if not row: raise HTTPException(404,"Track unavailable")
+        music_access(conn,uid,row[0])
+        audio=conn.execute("SELECT audio FROM profile_tracks WHERE id=%s",(track,)).fetchone()
+        if not audio: raise HTTPException(404,"Track unavailable")
+        return Response(bytes(audio[0]),media_type="audio/mpeg")
+
+@app.post("/profile/music/{track}/copy",status_code=201)
+def copy_track(track:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("SELECT user_id,title,artist FROM profile_tracks WHERE id=%s",(track,)).fetchone()
+        if not row: raise HTTPException(404,"Track unavailable")
+        music_access(conn,uid,row[0])
+        audio=conn.execute("SELECT audio FROM profile_tracks WHERE id=%s",(track,)).fetchone()
+        if not audio: raise HTTPException(404,"Track unavailable")
+        return {"id":str(add_track(conn,uid,row[1],row[2],audio[0]))}
+
+@app.delete("/profile/music/{track}")
+def remove_track(track:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        conn.execute("DELETE FROM profile_tracks WHERE id=%s AND user_id=%s",(track,uid))
+    return {"ok":True}
+
+class ContactReport(BaseModel):
+    reason: Literal["spam","harassment","other"]
+
+@app.post("/chats/{chat}/report",status_code=201)
+def report_contact(chat:UUID,data:ContactReport,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        peer=contact_peer(conn,uid,chat)
+        if not allowed(("report",str(uid)),5,3600): raise HTTPException(429,"Report limit")
+        conn.execute("INSERT INTO contact_reports(reporter_id,target_id,reason) VALUES (%s,%s,%s)",(uid,peer,data.reason))
+    return {"ok":True}
