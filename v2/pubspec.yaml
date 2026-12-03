@@ -18,6 +18,7 @@ dependencies:
   camera: 0.12.2
   record: 7.1.1
   video_player: 2.14.1
+  in_app_purchase: 3.3.1
 dev_dependencies:
   integration_test:
     sdk: flutter
