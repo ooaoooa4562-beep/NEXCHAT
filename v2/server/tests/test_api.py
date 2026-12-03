@@ -644,3 +644,43 @@ def test_nex_ai_editor_styles_languages_and_privacy(api,monkeypatch):
     assert "Friendly and concise" in calls[-1]["instructions"]
     assert api.post("/nex-ai/rewrite",headers=a,json={**data,"mode":"grammar","consent":False}).status_code==422
     assert len(calls)==7
+
+
+def test_secret_chat_auto_delete_expired_attachment(api):
+    _,at=account("timer_alice")
+    _,bt=account("timer_bob")
+    _,ct=account("timer_stranger")
+    a,b,c=auth(at),auth(bt),auth(ct)
+    alice,key=device(api,at)
+    device(api,bt)
+    device(api,ct)
+    chat=api.post("/chats",headers=a,json={"username":"timer_bob"}).json()["id"]
+    timer=f"/chats/{chat}/auto-delete"
+    assert api.put(timer,headers=c,json={"seconds":86400}).status_code==404
+    assert api.put(timer,headers=a,json={"seconds":12}).status_code==422
+    assert api.put(timer,headers=a,json={"seconds":86400}).is_success
+    assert api.get(f"/chats/{chat}/contact",headers=b).json()["auto_delete_seconds"]==86400
+    roster=api.get(f"/chats/{chat}/devices",headers=a).json()
+    box=json.dumps({"v":1,"n":b64(os.urandom(12)),"t":b64(os.urandom(16)),"c":b64(os.urandom(20))})
+    payload=main.canonical({"id":str(uuid4()),"sender":alice["id"],"boxes":{r["id"]:box for r in roster}})
+    envelope=main.canonical({"v":2,"payload":payload,"sig":signature(key,["NEXCHAT/message/v2",chat,payload])}).encode()
+    content=os.urandom(40)
+    sent=api.post(f"/chats/{chat}/attachments",headers={**a,"Content-Type":"application/octet-stream"},content=len(envelope).to_bytes(4,"big")+envelope+content)
+    assert sent.status_code==201,sent.text
+    mid=sent.json()["id"]
+    path=f"/chats/{chat}/messages"
+    attachment=f"{path}/{mid}/attachment"
+    assert api.get(attachment,headers=b).content==content
+    with main.db() as conn:
+        assert conn.execute("SELECT expires_at IS NOT NULL FROM messages WHERE id=%s",(mid,)).fetchone()[0]
+        conn.execute("UPDATE messages SET expires_at=now()-interval '1 second' WHERE id=%s",(mid,))
+    # Do not depend on the background cleanup running at the exact expiry.
+    assert api.get(path,headers=b).json()==[]
+    assert api.get(attachment,headers=b).status_code==404
+    assert api.get(attachment,headers=a).status_code==404
+    assert api.put(f"{path}/{mid}",headers=b,json={"action":"save"}).status_code==404
+    main.purge_expired_messages()
+    with main.db() as conn:
+        assert conn.execute("SELECT body FROM messages WHERE id=%s",(mid,)).fetchone()[0]=="0"
+        assert conn.execute("SELECT count(*) FROM message_attachments WHERE message_id=%s",(mid,)).fetchone()[0]==0
+    assert api.put(timer,headers=b,json={"seconds":0}).is_success
