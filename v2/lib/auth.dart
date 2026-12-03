@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'local_lock.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
@@ -9,12 +10,12 @@ class AuthGate extends StatefulWidget {
 }
 class _AuthGateState extends State<AuthGate> {
   static const base=String.fromEnvironment('API_URL',defaultValue:'https://nexchat-api-wxqg.onrender.com');
-  final email=TextEditingController(), username=TextEditingController(), password=TextEditingController(), code=TextEditingController();
+  final email=TextEditingController(), username=TextEditingController(), password=TextEditingController(), code=TextEditingController(), cloud=TextEditingController();
   final form=GlobalKey<FormState>();
-  bool register=false,busy=false,hidden=true, verifying=false;
+  bool register=false,busy=false,hidden=true, verifying=false, cloudRequired=false;
   String? error,token;
   Map<String,dynamic>? profile;
-  @override void dispose(){email.dispose();username.dispose();password.dispose();code.dispose();super.dispose();}
+  @override void dispose(){email.dispose();username.dispose();password.dispose();code.dispose();cloud.dispose();super.dispose();}
   Future<Map<String,dynamic>> request(String path,{Map<String,dynamic>? body,String? access,bool post=false}) async {
     final uri=Uri.parse('$base$path');
     final headers={'Content-Type':'application/json',if(access!=null)'Authorization':'Bearer $access'};
@@ -28,12 +29,13 @@ class _AuthGateState extends State<AuthGate> {
     if(busy||!form.currentState!.validate())return;
     setState((){busy=true;error=null;});
     try {
-      final data=await request(register?'/auth/register':'/auth/login',post:true,body:{'email':email.text.trim(),'password':password.text,if(register)'username':username.text.trim()});
+      final data=await request(register?'/auth/register':'/auth/login',post:true,body:{'email':email.text.trim(),'password':password.text,if(register)'username':username.text.trim(),if(!register&&cloudRequired)'cloud_password':cloud.text});
       if(data['verification_required']==true){if(mounted)setState((){verifying=true;register=false;});return;}
+      if(data['cloud_password_required']==true){if(mounted)setState(()=>cloudRequired=true);return;}
       final access=data['access_token'] as String;
       final user=await request('/auth/me',access:access);
       if(!mounted)return;
-      setState((){token=access;profile=user;password.clear();});
+      setState((){token=access;profile=user;password.clear();cloud.clear();cloudRequired=false;});
     }catch(e){if(mounted)setState(()=>error=e is Exception&&e.toString().startsWith('Exception: ')?e.toString().substring(11):'Не удалось подключиться к серверу. Попробуйте снова.');}
     finally{if(mounted)setState(()=>busy=false);}
   }
@@ -62,7 +64,7 @@ class _AuthGateState extends State<AuthGate> {
     if(mounted)setState((){profile=null;token=null;error=null;});
   }
   @override Widget build(BuildContext context){
-    if(profile!=null)return widget.builder(profile!,logout,token!);
+    if(profile!=null)return PinGate(key:ValueKey(profile!['id']),uid:profile!['id'].toString(),logout:logout,child:widget.builder(profile!,logout,token!));
     if(verifying)return Scaffold(body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:420),child:Column(mainAxisSize:MainAxisSize.min,children:[const Icon(Icons.mark_email_unread_outlined,size:64),const Text('Подтверждение почты'),const Text('Вставьте код из письма NEXCHAT'),TextField(controller:code,enabled:!busy,autocorrect:false,decoration:const InputDecoration(labelText:'Код подтверждения')),if(error!=null)Text(error!),FilledButton(onPressed:busy?null:verifyEmail,child:const Text('Подтвердить')),TextButton(onPressed:busy?null:resend,child:const Text('Отправить повторно')),TextButton(onPressed:busy?null:()=>setState(()=>verifying=false),child:const Text('Назад'))]))))));
     return Scaffold(body:SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:420),child:Form(key:form,child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
       Icon(Icons.send_rounded,size:72,color:Theme.of(context).colorScheme.primary),
@@ -71,10 +73,11 @@ class _AuthGateState extends State<AuthGate> {
       TextFormField(controller:email,enabled:!busy,keyboardType:TextInputType.emailAddress,decoration:const InputDecoration(labelText:'Email',prefixIcon:Icon(Icons.email_outlined),border:OutlineInputBorder()),validator:(v)=>v==null||!v.contains('@')?'Введите email':null),
       if(register)...[const SizedBox(height:12),TextFormField(controller:username,enabled:!busy,decoration:const InputDecoration(labelText:'Имя пользователя',prefixIcon:Icon(Icons.person_outline),border:OutlineInputBorder()),validator:(v)=>!RegExp(r'^[a-z0-9_]{3,32}$').hasMatch(v??'')?'3–32 символа: a–z, 0–9, _':null)],
       const SizedBox(height:12),TextFormField(controller:password,enabled:!busy,obscureText:hidden,decoration:InputDecoration(labelText:'Пароль',prefixIcon:const Icon(Icons.lock_outline),border:const OutlineInputBorder(),suffixIcon:IconButton(onPressed:()=>setState(()=>hidden=!hidden),icon:Icon(hidden?Icons.visibility:Icons.visibility_off))),validator:(v)=>v==null||v.isEmpty||(register&&v.length<12)||v.length>128?'Проверьте пароль (при регистрации от 12 символов)':null,onFieldSubmitted:(_)=>submit()),
+      if(!register&&cloudRequired)TextFormField(controller:cloud,obscureText:true,enabled:!busy,decoration:const InputDecoration(labelText:'Облачный пароль'),validator:(v)=>v==null||v.isEmpty?'Введите облачный пароль':null,onFieldSubmitted:(_)=>submit()),
       if(error!=null)Padding(padding:const EdgeInsets.only(top:12),child:Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error))),
       const SizedBox(height:20),FilledButton(onPressed:busy?null:submit,child:busy?const SizedBox(width:20,height:20,child:CircularProgressIndicator(strokeWidth:2)):Text(register?'Зарегистрироваться':'Войти')),
       if(!register)TextButton(onPressed:busy?null:resend,child:const Text('Получить код подтверждения')),
-      TextButton(onPressed:busy?null:()=>setState((){register=!register;error=null;}),child:Text(register?'Уже есть аккаунт? Войти':'Нет аккаунта? Регистрация'))
+      TextButton(onPressed:busy?null:()=>setState((){register=!register;cloudRequired=false;cloud.clear();error=null;}),child:Text(register?'Уже есть аккаунт? Войти':'Нет аккаунта? Регистрация'))
     ])))))));
   }
 }
