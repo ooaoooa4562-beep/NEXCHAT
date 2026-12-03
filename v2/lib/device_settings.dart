@@ -23,7 +23,8 @@ class _DeviceSettingsState extends State<DeviceSettings>{
   finally{if(mounted)setState(()=>busy=false);}
  }
  Future<void> showCode(Map<String,dynamic> d,{bool approve=false}) async{
-  final code=await multi.deviceCode(d);
+  late final String code;
+  try{code=await multi.deviceCode(d);}catch(e){if(mounted)setState(()=>error=e.toString());return;}
   if(!mounted)return;
   final yes=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
    title:Text(approve?'Подтверждение нового устройства':'Код устройства'),
@@ -53,7 +54,7 @@ class _DeviceSettingsState extends State<DeviceSettings>{
    if(error!=null)Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
    for(final d in rows)Card(child:Column(children:[
     ListTile(leading:const Icon(Icons.devices),title:Text(d['label'].toString()),subtitle:Text('${d['current']==true?'Это устройство · ':''}${switch(d['state']){'active'=>'Подтверждено','pending'=>'Ожидает подтверждения',_=>'Отозвано'}}')),
-    if(d['current']==true&&d['state']=='pending')TextButton(onPressed:busy?null:()=>showCode(d),child:const Text('Показать код устройства')),
+    if(d['current']==true&&d['state']!='revoked')TextButton(onPressed:busy?null:()=>showCode(d),child:const Text('Показать код устройства')),
     if(active&&d['current']!=true&&d['state']=='pending')TextButton(onPressed:busy?null:()=>showCode(d,approve:true),child:const Text('Подтвердить')),
     if(active&&d['current']!=true&&d['state']!='revoked')TextButton(onPressed:busy?null:()=>revoke(d),child:const Text('Отозвать')),
    ]))
