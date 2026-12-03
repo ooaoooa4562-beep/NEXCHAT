@@ -16,6 +16,8 @@ void main(){
    await tester.tap(footer);
    await tester.pump();
    expect(count,1);
+   await tester.pumpWidget(const SizedBox.shrink());
+   await tester.pump(const Duration(seconds:1));
  });
  test('Diagnostic logging accepts only known event codes and is bounded',(){
    final p=ChatPrefs('test');
