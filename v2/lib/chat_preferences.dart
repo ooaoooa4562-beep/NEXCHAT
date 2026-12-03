@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 import 'secure_store.dart';
+import 'chat_appearance.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 
@@ -12,6 +13,15 @@ class ChatPrefs extends ChangeNotifier {
   int color=0,wall=0;
   int? customAccent,customBackground,gradientEnd;
   bool useGradient=false;
+  ChatLook appearance=const ChatLook();
+  Map<String,ChatLook> chatLooks={};
+  ChatLook lookFor(String? id)=>id==null?appearance:chatLooks[id]??appearance;
+  Future<void> changeLook(String? id,ChatLook? value) async {
+    if(id==null){appearance=value??const ChatLook();}
+    else if(value==null){chatLooks.remove(id);}
+    else{if(chatLooks.length>=200&&!chatLooks.containsKey(id))throw StateError('Too many custom chats');chatLooks[id]=value;}
+    await save();
+  }
   bool three=false,saver=false;
   bool compact=false,bold=false,frameMetrics=false,diagnosticLogging=false,experimental=false;
   bool cameraCapture=false;
@@ -52,6 +62,9 @@ class ChatPrefs extends ChangeNotifier {
     customBackground=m['customBackground'] is int?m['customBackground'] as int:null;
     gradientEnd=m['gradientEnd'] is int?m['gradientEnd'] as int:null;
     useGradient=m['useGradient']==true;
+    appearance=ChatLook.fromJson(m['appearance']);
+    final looks=m['chatLooks'];
+    if(looks is Map){chatLooks={for(final e in looks.entries.take(200))if(e.key is String)e.key as String:ChatLook.fromJson(e.value)};}
     three=m['three']==true;saver=m['saver']==true;
     compact=m['compact']==true;bold=m['bold']==true;frameMetrics=m['frameMetrics']==true;
     diagnosticLogging=m['diagnosticLogging']==true;experimental=m['experimental']==true;cameraCapture=m['cameraCapture']==true;
@@ -68,11 +81,12 @@ class ChatPrefs extends ChangeNotifier {
   }
   Future<void> save() async {
     notifyListeners();
-    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'customAccent':customAccent,'customBackground':customBackground,'gradientEnd':gradientEnd,'useGradient':useGradient,'three':three,'saver':saver,'compact':compact,'bold':bold,'frameMetrics':frameMetrics,'diagnosticLogging':diagnosticLogging,'experimental':experimental,'cameraCapture':cameraCapture,'autoReply':autoReply,'autoReplyText':autoReplyText,'doneBlue':doneBlue,'doneCircle':doneCircle,'newVoice':newVoice,'voiceNoise':voiceNoise,'videoResolution':videoResolution,'cameraResolution':cameraResolution,'videoFps':videoFps,'videoBitrate':videoBitrate,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
+    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'customAccent':customAccent,'customBackground':customBackground,'gradientEnd':gradientEnd,'useGradient':useGradient,'appearance':appearance.toJson(),'chatLooks':chatLooks.map((k,v)=>MapEntry(k,v.toJson())),'three':three,'saver':saver,'compact':compact,'bold':bold,'frameMetrics':frameMetrics,'diagnosticLogging':diagnosticLogging,'experimental':experimental,'cameraCapture':cameraCapture,'autoReply':autoReply,'autoReplyText':autoReplyText,'doneBlue':doneBlue,'doneCircle':doneCircle,'newVoice':newVoice,'voiceNoise':voiceNoise,'videoResolution':videoResolution,'cameraResolution':cameraResolution,'videoFps':videoFps,'videoBitrate':videoBitrate,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
   }
   Color get accent=>Color(customAccent??colors[color]);
   Gradient? get bubbleGradient=>useGradient&&gradientEnd!=null?LinearGradient(colors:[accent,Color(gradientEnd!)]):null;
-  BoxDecoration background()=>BoxDecoration(color:Color(customBackground??backgrounds[wall]),image:wallpaper==null?null:DecorationImage(image:MemoryImage(base64Decode(wallpaper!)),fit:BoxFit.cover));
+  BoxDecoration background([String? id]){final look=lookFor(id);return BoxDecoration(color:Color(look.background??customBackground??backgrounds[wall]),image:wallpaper==null?null:DecorationImage(image:MemoryImage(base64Decode(wallpaper!)),fit:BoxFit.cover,opacity:look.wallpaperOpacity));}
+  Future<void> openAppearance(BuildContext context,[String? id])=>Navigator.push<void>(context,MaterialPageRoute(builder:(_)=>AppearanceEditor(initial:lookFor(id),fallbackAccent:accent,fallbackBackground:Color(customBackground??backgrounds[wall]),fallbackGradient:bubbleGradient,fallbackRadius:radius,fallbackSize:size,save:(value)=>changeLook(id,value),perChat:id!=null)));
   void applySwipe(String id){
     final set=swipe=='archive'?archived:pinned;
     if(!set.add(id))set.remove(id);
@@ -102,6 +116,7 @@ class _ChatPreferencesScreenState extends State<ChatPreferencesScreen>{
   }
   Widget bubble(String s,bool own)=>Align(alignment:own?Alignment.centerRight:Alignment.centerLeft,child:Container(margin:const EdgeInsets.all(6),padding:const EdgeInsets.all(12),decoration:BoxDecoration(color:own?p.accent:const Color(0xff263747),borderRadius:BorderRadius.circular(p.radius)),child:Text(s,style:TextStyle(color:Colors.white,fontSize:p.size))));
   @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Настройки чатов')),body:ListView(padding:const EdgeInsets.all(16),children:[
+    ListTile(leading:const Icon(Icons.tune),title:const Text('Расширенное оформление'),subtitle:const Text('8 тем, цвета, шрифты и панель ввода'),onTap:() async {await p.openAppearance(context);if(mounted)setState((){});}),
     const Text('Размер текста сообщений'),Slider(value:p.size,min:12,max:26,divisions:14,label:p.size.round().toString(),onChanged:(v)=>change(()=>p.size=v)),
     Container(decoration:p.background(),padding:const EdgeInsets.all(12),child:Column(children:[bubble('Доброе утро! 👋',false),bubble('Привет! 😎',true)])),
     ListTile(leading:const Icon(Icons.wallpaper),title:const Text('Изменить обои'),onTap:pick),
