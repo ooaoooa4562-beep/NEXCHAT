@@ -7,6 +7,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.nio.ByteBuffer
 
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -34,6 +35,7 @@ class MainActivity : FlutterActivity() {
                     val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                     val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                     val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    val buffer = ByteBuffer.allocate(8388608)
                     var videoBytes = 0L
                     var frames = 0L
                     var first = -1L
@@ -42,7 +44,10 @@ class MainActivity : FlutterActivity() {
                         if (extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
                             extractor.selectTrack(i)
                             while (extractor.sampleTrackIndex >= 0) {
-                                videoBytes += extractor.sampleSize.coerceAtLeast(0L)
+                                buffer.clear()
+                                val sample = extractor.readSampleData(buffer, 0)
+                                if (sample < 0) break
+                                videoBytes += sample.toLong()
                                 val ts = extractor.sampleTime
                                 if (first < 0L) first = ts
                                 last = maxOf(last, ts)
