@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import psycopg
 from psycopg.errors import UniqueViolation
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 from argon2 import PasswordHasher
@@ -74,7 +74,7 @@ def allowed(key, maximum, window):
 @app.middleware("http")
 async def protect(request: Request, call_next):
     ip = request.client.host if request.client else "unknown"
-    auth = request.url.path in ("/auth/login", "/auth/register", "/auth/verify", "/auth/resend")
+    auth = request.url.path in ("/auth/login", "/auth/register", "/auth/verify", "/auth/resend", "/auth/password-reset/request", "/auth/password-reset/confirm", "/auth/account/delete")
     if not allowed(("http", ip, auth), 10 if auth else 180, 60):
         return JSONResponse({"detail":"Too many requests"}, status_code=429, headers={"Retry-After":"60"})
     upload = request.method == "POST" and (request.url.path in ("/profile/music","/stories") or re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments", request.url.path))
@@ -415,18 +415,25 @@ async def realtime(ws:WebSocket,chat:UUID):
 import base64, json
 
 def issue_verification(conn, uid, email):
+    token=secrets.token_urlsafe(32)
+    conn.execute("INSERT INTO email_verifications(user_id,token_hash,expires_at) VALUES (%s,%s,now()+interval '30 minutes') ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at",(uid,digest(token)))
+    send_code(email, token)
+
+
+def send_code(email, token, purpose="verify"):
     from urllib.request import Request as UrlRequest, urlopen
     from urllib.error import URLError
     use_google = os.environ.get("MAIL_PROVIDER") == "google"
     if not use_google and not os.environ.get("RESEND_API_KEY"):
         raise HTTPException(503,"Email service not configured")
-    token=secrets.token_urlsafe(32)
-    conn.execute("INSERT INTO email_verifications(user_id,token_hash,expires_at) VALUES (%s,%s,now()+interval '30 minutes') ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at",(uid,digest(token)))
     if use_google:
         import mail_bridge
-        mail_bridge.send(email, token)
+        if purpose=="verify":
+            mail_bridge.send(email, token)
+        else:
+            mail_bridge.send(email, token, purpose=purpose)
         return
-    payload={"from":os.environ.get("RESEND_FROM_EMAIL","NEXCHAT <onboarding@resend.dev>"),"to":[str(email)],"subject":"NEXCHAT email verification","text":"Your verification code (valid 30 minutes): "+token}
+    payload={"from":os.environ.get("RESEND_FROM_EMAIL","NEXCHAT <onboarding@resend.dev>"),"to":[str(email)],"subject":"NEXCHAT password reset" if purpose=="reset" else "NEXCHAT email verification","text":("Your password reset code (valid 15 minutes): " if purpose=="reset" else "Your verification code (valid 30 minutes): ")+token}
     request=UrlRequest("https://api.resend.com/emails",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+os.environ["RESEND_API_KEY"],"User-Agent":"NEXCHAT/2.0","Content-Type":"application/json","Accept":"application/json"},method="POST")
     try:
         with urlopen(request,timeout=15) as response:
@@ -474,6 +481,87 @@ def resend(data:Login):
             return {"ok":True,"already_verified":True,"verification_required":False}
         issue_verification(conn,row[0],data.email.lower())
     return {"ok":True,"verification_required":True,"expires_in":1800}
+class ResetRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetConfirm(ResetRequest):
+    token: str = Field(pattern=r"^r1_[A-Za-z0-9_-]{43}$")
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+def deliver_reset(email):
+    try:
+        with db() as conn:
+            row = conn.execute("SELECT id FROM users WHERE email=%s AND email_verified FOR UPDATE", (email,)).fetchone()
+            if row is None:
+                return
+            token = "r1_" + secrets.token_urlsafe(32)
+            conn.execute("""
+                INSERT INTO password_resets(user_id,token_hash,expires_at)
+                VALUES (%s,%s,now()+interval '15 minutes')
+                ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at
+            """, (row[0],digest(token)))
+            send_code(email, token, purpose="reset")
+    except (HTTPException, psycopg.Error):
+        logging.getLogger("nexchat").warning("Password reset delivery deferred or unavailable")
+
+
+@app.post("/auth/password-reset/request",status_code=202)
+def reset_request(data:ResetRequest, tasks:BackgroundTasks):
+    email=data.email.lower()
+    if allowed(("reset-email",digest(email)),3,900):
+        tasks.add_task(deliver_reset,email)
+    return {"accepted":True}
+
+
+@app.post("/auth/password-reset/confirm")
+def reset_confirm(data:ResetConfirm):
+    with db() as conn:
+        row=conn.execute("""SELECT u.id FROM users u JOIN password_resets r ON r.user_id=u.id
+            WHERE u.email=%s AND u.email_verified AND r.token_hash=%s AND r.expires_at>now()
+            FOR UPDATE OF u""",(data.email.lower(),digest(data.token))).fetchone()
+        if row is None:
+            raise HTTPException(400,"Invalid or expired code")
+        consumed=conn.execute("DELETE FROM password_resets WHERE user_id=%s AND token_hash=%s "
+                              "AND expires_at>now() RETURNING user_id",(row[0],digest(data.token))).fetchone()
+        if not consumed:
+            raise HTTPException(400,"Invalid or expired code")
+        conn.execute("UPDATE users SET password_hash=%s WHERE id=%s",(ph.hash(data.new_password),row[0]))
+        conn.execute("DELETE FROM sessions WHERE user_id=%s",(row[0],))
+    return {"ok":True}
+
+
+class DeleteAccount(BaseModel):
+    password: str = Field(min_length=1,max_length=128)
+    cloud_password: str = Field(default="",max_length=128)
+    confirmation: Literal["DELETE"]
+
+
+@app.post("/auth/account/delete")
+def delete_account(data:DeleteAccount,credentials=Depends(bearer)):
+    token=credentials.credentials
+    with db() as conn:
+        uid=identify(conn,token)
+        if not allowed(("delete-account",str(uid)),5,300):
+            raise HTTPException(429,"Too many attempts")
+        lock_devices(conn,uid)
+        account=conn.execute("SELECT password_hash,cloud_password_hash FROM users WHERE id=%s FOR UPDATE",(uid,)).fetchone()
+        identify(conn,token)
+        try:
+            ph.verify(account[0],data.password)
+            if account[1]:
+                ph.verify(account[1],data.cloud_password)
+        except VerificationError:
+            raise HTTPException(401,"Invalid credentials")
+        conn.execute("DELETE FROM messages WHERE sender_id=%s",(uid,))
+        conn.execute("DELETE FROM users WHERE id=%s",(uid,))
+    with live_lock:
+        for key in [k for k,v in live_rooms.items() if v.get("owner")==uid]:
+            del live_rooms[key]
+    return {"ok":True}
+
+
 class PublicKey(BaseModel):
     key: str = Field(min_length=44,max_length=44)
 @app.put("/keys/me")

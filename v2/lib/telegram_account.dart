@@ -363,7 +363,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
     final content=obj(m?['content']),file=mediaFile(content);
     final label=preview(m);
     return Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
-      NexLinkText(label,links:messageLinks(m)),
+      NexLinkText(label,account:widget.uid,links:messageLinks(m)),
       if(file!=null&&content!=null&&!protected(m))TextButton.icon(onPressed:busy?null:()=>showMedia(content),icon:const Icon(Icons.play_circle_outline),label:Text(kind(content)=='messageDocument'?'Загрузить файл':'Открыть медиа')),
     ]);
   }

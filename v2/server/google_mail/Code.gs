@@ -24,8 +24,10 @@ function doPost(e) {
       .map(x=>('0'+(x&255).toString(16)).slice(-2)).join('');
     if(!equal(request.signature,expected)) return reply(false);
     const d=JSON.parse(request.payload);
+    const reset=d.purpose==='reset';
+    if (d.purpose && !reset && d.purpose!=='verify') return reply(false);
     if(typeof d.email!=='string'||d.email.length>254||!/^[^\s,@;<>]+@[^\s,@;<>]+\.[^\s,@;<>]+$/.test(d.email)||
-       !/^[A-Za-z0-9_-]{43}$/.test(d.token)||!/^[a-f0-9]{32}$/.test(d.nonce)||
+       !(reset ? /^r1_[A-Za-z0-9_-]{43}$/ : /^[A-Za-z0-9_-]{43}$/).test(d.token)||!/^[a-f0-9]{32}$/.test(d.nonce)||
        !Number.isInteger(d.ts)||Math.abs(Date.now()/1000-d.ts)>180) return reply(false);
     const lock=LockService.getScriptLock();
     if(!lock.tryLock(5000)) return reply(false);
@@ -37,7 +39,8 @@ function doPost(e) {
       if(nonces[d.nonce]||sends.length>=80||MailApp.getRemainingDailyQuota()<1) return reply(false);
       nonces[d.nonce]=now;sends.push(now);
       p.setProperty('MAIL_STATE',JSON.stringify({sends:sends,nonces:nonces}));
-      MailApp.sendEmail(d.email,'NEXCHAT — подтверждение почты',
+      MailApp.sendEmail(d.email,reset?'NEXCHAT — восстановление пароля':'NEXCHAT — подтверждение почты',
+        reset?'Код для смены пароля NEXCHAT (15 минут):\n\n'+d.token+'\n\nЕсли вы не запрашивали смену пароля, проигнорируйте письмо.':
         'Ваш код подтверждения NEXCHAT (действителен 30 минут):\n\n'+d.token+'\n\nЕсли вы не регистрировались, проигнорируйте письмо.',
         {name:'NEXCHAT'});
       return reply(true);

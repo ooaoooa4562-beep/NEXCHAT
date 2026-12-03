@@ -570,3 +570,48 @@ def test_registration_email_identity_and_bound_verification(api,monkeypatch):
     assert api.post("/auth/login",json=data).status_code==200
     with main.db() as conn:
         assert conn.execute("SELECT count(*) FROM users WHERE email=%s",("testuser@example.org",)).fetchone()[0]==1
+
+
+def test_recovery_is_separate_single_use_and_preserves_cloud_password(api,monkeypatch):
+    import mail_bridge
+    uid, token=account("recoverer")
+    monkeypatch.setenv("MAIL_PROVIDER","google")
+    mail=[]
+    monkeypatch.setattr(mail_bridge,"send",lambda email,token,purpose:mail.append((email,token,purpose)))
+    cloud="cloud-password-that-stays"
+    with main.db() as conn:
+        conn.execute("UPDATE users SET cloud_password_hash=%s WHERE id=%s",(main.ph.hash(cloud),uid))
+    email="recoverer@example.org"
+    for address in ("absent@example.org",email,email):
+        r=api.post("/auth/password-reset/request",json={"email":address})
+        assert r.status_code==202 and r.json()=={"accepted":True}
+    assert len(mail)==2 and mail[-1][2]=="reset"
+    payload={"email":email,"new_password":"changed password for testing"}
+    def confirm(code):
+        return api.post("/auth/password-reset/confirm",json={**payload,"token":code})
+    assert confirm(mail[0][1]).status_code==400
+    assert confirm(mail[1][1]).is_success
+    assert confirm(mail[1][1]).status_code==400
+    assert api.get("/auth/me",headers=auth(token)).status_code==401
+    creds={"email":email,"password":payload["new_password"]}
+    assert api.post("/auth/login",json=creds).json()=={"cloud_password_required":True}
+    assert "access_token" in api.post("/auth/login",json={**creds,"cloud_password":cloud}).json()
+
+
+def test_self_deletion_preserves_other_account_and_messages(api):
+    uid,token=account("departing")
+    _,other=account("remaining")
+    password="correct password for deletion"
+    chat=api.post("/chats",headers=auth(token),json={"username":"remaining"}).json()["id"]
+    with main.db() as conn:
+        conn.execute("UPDATE users SET password_hash=%s WHERE id=%s",(main.ph.hash(password),uid))
+        conn.execute("INSERT INTO messages(chat_id,sender_id,body) SELECT %s,id,'legacy' FROM users",(chat,))
+    body={"password":"wrong","confirmation":"DELETE"}
+    assert api.post("/auth/account/delete",headers=auth(token),json=body).status_code==401
+    assert api.get("/auth/me",headers=auth(token)).is_success
+    assert api.post("/auth/account/delete",headers=auth(token),json={**body,"password":password}).is_success
+    assert api.get("/auth/me",headers=auth(token)).status_code==401
+    assert api.get("/auth/me",headers=auth(other)).is_success
+    with main.db() as conn:
+        assert conn.execute("SELECT count(*) FROM messages WHERE chat_id=%s",(chat,)).fetchone()==(1,)
+        assert conn.execute("SELECT count(*) FROM users WHERE id=%s",(uid,)).fetchone()==(0,)

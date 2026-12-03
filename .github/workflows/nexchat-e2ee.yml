@@ -84,7 +84,7 @@ jobs:
           api-level: 35
           arch: x86_64
           working-directory: v2
-          script: flutter test integration_test/startup_test.dart -d emulator-5554
+          script: flutter test integration_test/startup_test.dart integration_test/browser_test.dart -d emulator-5554
 
   windows:
     runs-on: windows-latest
@@ -100,7 +100,7 @@ jobs:
           name: nexchat-v2-resolved-lockfile
           path: v2
       - run: flutter pub get --enforce-lockfile
-      - run: flutter test integration_test/startup_test.dart -d windows
+      - run: flutter test integration_test/startup_test.dart integration_test/browser_test.dart -d windows
       - run: flutter build windows --release --no-pub
       - name: Package runner, assets and runtime DLLs
         shell: pwsh

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'local_lock.dart';
+import 'account_recovery.dart';
 import 'secure_store.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
@@ -64,6 +65,7 @@ class _AuthGateState extends State<AuthGate> {
   String get normalizedCode=>code.text.replaceAll(RegExp(r'\s+'),'');
   Future<Map<String,dynamic>> request(String path,{Map<String,dynamic>? body,String? access,bool post=false}) async {
     final uri=Uri.parse('$base$path');
+    if(uri.scheme!='https'||uri.userInfo.isNotEmpty)throw const AuthRequestError(0,'Для NEXCHAT API требуется HTTPS');
     final headers={'Content-Type':'application/json',if(access!=null)'Authorization':'Bearer $access'};
     try {
       final response=await (post?http.post(uri,headers:headers,body:jsonEncode(body??{})):http.get(uri,headers:headers)).timeout(const Duration(seconds:120));
@@ -196,6 +198,10 @@ class _AuthGateState extends State<AuthGate> {
       if(!register&&cloudRequired)TextFormField(controller:cloud,obscureText:true,enabled:!busy,decoration:const InputDecoration(labelText:'Облачный пароль'),validator:(v)=>v==null||v.isEmpty?'Введите облачный пароль':null,onFieldSubmitted:(_)=>submit()),
       if(error!=null)Padding(padding:const EdgeInsets.only(top:12),child:Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error))),
       const SizedBox(height:20),FilledButton(onPressed:busy?null:submit,child:busy?const SizedBox(width:20,height:20,child:CircularProgressIndicator(strokeWidth:2)):Text(register?'Зарегистрироваться':'Войти')),
+      if(!register)TextButton(onPressed:busy?null:()async{
+        final account=await Navigator.push<String>(context,MaterialPageRoute(builder:(_)=>PasswordRecovery(initialEmail:normalizedEmail,request:(path,data)=>request(path,post:true,body:data))));
+        if(account!=null&&mounted)setState((){email.text=account;password.clear();cloud.clear();cloudRequired=false;error='Пароль изменён. Войдите с новым паролем.';});
+      },child:const Text('Забыли пароль?')),
       if(!register)TextButton(onPressed:busy?null:resend,child:const Text('Получить код подтверждения')),
       TextButton(onPressed:busy||checkingConnection?null:checkConnection,child:Text(checkingConnection?'Проверяем подключение…':'Проверить подключение к серверу')),
       if(connectionResult!=null)Text(connectionResult!,textAlign:TextAlign.center),

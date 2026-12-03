@@ -15,6 +15,7 @@ import 'stories.dart';
 import 'social_extras.dart';
 import 'nex_extras.dart';
 import 'profile_tools.dart';
+import 'account_recovery.dart';
 import 'personal_channel.dart';
 
 class AccountSettings extends StatefulWidget {
@@ -125,6 +126,16 @@ class _AccountSettingsState extends State<AccountSettings> {
     Text('Конфиденциальность и безопасность',style:Theme.of(context).textTheme.titleLarge),
     ListTile(leading:const Icon(Icons.cloud_outlined),title:const Text('Облачный пароль'),subtitle:Text(profile['cloud_password_enabled']==true?'Включён':'Выключен'),onTap:busy?null:cloud),
     ListTile(leading:const Icon(Icons.pin_outlined),title:const Text('Код-пароль приложения'),subtitle:const Text('Локальная блокировка'),onTap:busy?null:()=>configurePin(context,profile['id'].toString())),
+    ListTile(leading:const Icon(Icons.person_remove_outlined),title:const Text('Удалить мой аккаунт'),onTap:busy?null:()async{
+      final removed=await Navigator.push<bool>(context,MaterialPageRoute(builder:(_)=>DeleteMyAccount(cloudEnabled:profile['cloud_password_enabled']==true,request:(path,data) async{
+        final uri=Uri.parse('${widget.base}$path');
+        if(uri.scheme!='https')throw StateError('Требуется HTTPS');
+        final r=await http.post(uri,headers:{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'},body:jsonEncode(data)).timeout(const Duration(seconds:45));
+        if(r.statusCode!=200)throw StateError(r.statusCode==401?'Проверьте пароль и облачный пароль':'Удаление не подтверждено сервером');
+        return Map<String,dynamic>.from(jsonDecode(r.body) as Map);
+      })));
+      if(removed==true&&mounted)Navigator.pop(context,{'account_removed':true});
+    }),
     if(error!=null)Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
     if(busy)const LinearProgressIndicator(),
     if(widget.prefs.experimental)Card(child:ListTile(leading:const Icon(Icons.science_outlined),title:const Text('Экспериментальные настройки'),subtitle:const Text('Меню отладки'),onTap:openDebug)),
