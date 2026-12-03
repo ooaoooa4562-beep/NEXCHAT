@@ -14,6 +14,7 @@ import 'premium.dart';
 import 'play_billing.dart';
 import 'stories.dart';
 import 'nex_extras.dart';
+import 'nex_ai.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
@@ -149,6 +150,14 @@ class _LiveChatState extends State<LiveChat>{
    if(!mounted||disposed||!widget.prefs.autoReply||!widget.prefs.premium||verifiedRoster!=roster||WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed||ModalRoute.of(context)?.isCurrent!=true)return;
    await http.post(Uri.parse('$base$path/messages'),headers:headers,body:jsonEncode({'body':envelope})).timeout(const Duration(seconds:30));
   }catch(_){}finally{replyBusy=false;}
+ }
+ Future<void> editWithAi() async {
+  if(!draftReady||sending||input.text.trim().isEmpty)return;
+  final original=input.text;
+  final result=await openNexAi(context,ProfileApi(base,widget.token),original);
+  if(!mounted||disposed||result==null||input.text!=original)return;
+  if(utf8.encode(result).length>widget.prefs.textLimit){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Результат превышает лимит сообщения')));return;}
+  input.text=result;input.selection=TextSelection.collapsed(offset:result.length);
  }
  Future<void> quickReplies() async {
   if(!draftReady)return;
@@ -365,12 +374,14 @@ class _LiveChatState extends State<LiveChat>{
    final own=message['sender_id']==widget.uid;
    final saved=message['saved']==true,pinned=message['pinned']==true;
    final action=await showModalBottomSheet<String>(context:context,builder:(c)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
+     if(message['verified']==true&&message['file']==null)ListTile(leading:const Icon(Icons.translate),title:const Text('Перевести с NEX AI'),onTap:()=>Navigator.pop(c,'translate')),
      ListTile(leading:const Icon(Icons.bookmark_outline),title:Text(saved?'Убрать из избранного':'Добавить в избранное'),onTap:()=>Navigator.pop(c,saved?'unsave':'save')),
      ListTile(leading:const Icon(Icons.push_pin_outlined),title:Text(pinned?'Открепить':'Закрепить в чате'),onTap:()=>Navigator.pop(c,pinned?'unpin':'pin')),
      ListTile(leading:const Icon(Icons.visibility_off_outlined),title:const Text('Удалить у себя'),onTap:()=>Navigator.pop(c,'hide')),
      if(own)ListTile(leading:const Icon(Icons.delete_outline),title:const Text('Удалить у всех'),onTap:()=>Navigator.pop(c,'remove')),
    ])));
    if(action==null||!mounted)return;
+   if(action=='translate'){await openNexAi(context,ProfileApi(base,widget.token),message['body'].toString(),translationOnly:true);return;}
    if(action=='hide'||action=='remove'){
      final confirmed=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
        title:Text(action=='hide'?'Удалить у себя?':'Удалить у всех?'),
@@ -429,7 +440,7 @@ class _LiveChatState extends State<LiveChat>{
  ])),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:widget.prefs.textLimit,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:widget.prefs.textLimit,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(tooltip:'NEX AI',onPressed:draftReady&&!sending?editWithAi:null,icon:const Icon(Icons.auto_awesome)),IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
  ]));
  }
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
