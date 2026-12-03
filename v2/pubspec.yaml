@@ -9,5 +9,7 @@ dependencies:
   http: ^1.2.2
   cryptography: 2.7.0
   flutter_secure_storage: 9.2.4
+  image_picker: ^1.1.2
+  image: ^4.5.4
 flutter:
   uses-material-design: true
