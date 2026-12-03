@@ -474,3 +474,29 @@ def test_personal_channel_and_live_access(api):
     finally:
         assert api.delete(path,headers=a).status_code==200
     assert api.get(path+"/frame",headers=a).status_code==404
+
+
+def test_google_mail_registration(api, monkeypatch):
+    import hashlib, hmac, requests
+    secret = "test-only-secret-" + "x"*32
+    monkeypatch.setenv("MAIL_PROVIDER","google")
+    monkeypatch.setenv("GOOGLE_MAIL_SECRET",secret)
+    monkeypatch.setenv("GOOGLE_MAIL_WEBAPP_URL","https://script.google.com/macros/s/test_deployment/exec")
+    mail=[]
+    class Reply:
+        status_code=200
+        def json(self): return {"ok":True}
+    def send(url, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        data=kwargs["json"]
+        assert hmac.compare_digest(data["signature"],hmac.new(secret.encode(),data["payload"].encode(),hashlib.sha256).hexdigest())
+        payload=json.loads(data["payload"])
+        assert payload["email"]=="google_test@example.org"
+        mail.append(payload["token"])
+        return Reply()
+    monkeypatch.setattr(requests,"post",send)
+    creds={"email":"google_test@example.org","password":"test-only-password"}
+    assert api.post("/auth/register",json={**creds,"username":"google_test"}).status_code==201
+    assert api.post("/auth/login",json=creds).status_code==403
+    assert api.post("/auth/verify",json={"token":mail[0]}).is_success
+    assert api.post("/auth/login",json=creds).is_success
