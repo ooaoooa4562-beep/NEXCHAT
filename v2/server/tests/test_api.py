@@ -526,9 +526,9 @@ def test_restart_unverified_registration(api,monkeypatch):
     assert api.post("/auth/verify",json={"token":mail[1][1]}).status_code==200
     assert api.post("/auth/verify",json={"token":mail[1][1]}).status_code==400
     assert api.post("/auth/register",json=old).status_code==409
-    assert api.post("/auth/login",json=old).status_code==401
-    # Clear only the test process's IP rate limiter before checking login.
+    # Start a fresh test rate-limit window before checking both passwords.
     main.limits.clear()
+    assert api.post("/auth/login",json=old).status_code==401
     result=api.post("/auth/login",json=new)
     assert result.status_code==200,result.text
     assert api.get("/auth/me",headers=auth(result.json()["access_token"])).json()["username"]=="retry_new"
