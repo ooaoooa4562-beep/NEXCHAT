@@ -290,8 +290,15 @@ class _TelegramAccountState extends State<TelegramAccount> {
       final e=obj(raw), type=obj(e?['type']);
       final offset=e?['offset'],len=e?['length'];
       if(offset is! int||len is! int||offset<0||len<1||offset+len>value.length)continue;
-      final dest=kind(type)=='textEntityTypeTextUrl'?type?['url']?.toString():kind(type)=='textEntityTypeUrl'?value.substring(offset,offset+len):null;
-      if(dest!=null){final u=nexWebUri(dest.contains('://')?dest:'https://$dest');if(u!=null)links.add(NexLink(offset,offset+len,u));}
+      final dest = switch (kind(type)) {
+        'textEntityTypeTextUrl' => type?['url']?.toString(),
+        'textEntityTypeUrl' => value.substring(offset, offset + len),
+        _ => null,
+      };
+      if (dest != null) {
+        final uri = nexWebUri(dest.contains(':') ? dest : 'https://$dest');
+        if (uri != null) links.add(NexLink(offset,offset+len,uri));
+      }
     }
     return links;
   }
