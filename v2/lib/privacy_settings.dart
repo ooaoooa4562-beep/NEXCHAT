@@ -1,10 +1,13 @@
 import 'dart:convert';
+import 'chat_preferences.dart';
+import 'experimental_settings.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
 
 class PrivacySettings extends StatefulWidget{
  final String base,token;
- const PrivacySettings({super.key,required this.base,required this.token});
+ final ChatPrefs? prefs;
+ const PrivacySettings({super.key,required this.base,required this.token,this.prefs});
  @override State<PrivacySettings> createState()=>_PrivacySettingsState();
 }
 class _PrivacySettingsState extends State<PrivacySettings>{
@@ -60,5 +63,6 @@ class _PrivacySettingsState extends State<PrivacySettings>{
  const Divider(),Text('Устройства и сеансы',style:Theme.of(context).textTheme.titleLarge),
  for(final s in sessions)ListTile(leading:const Icon(Icons.devices),title:Text(s['current']==true?'Это устройство':s['device_name'].toString()),subtitle:Text('Вход: ${s['created_at']}'),trailing:s['current']==true?const Icon(Icons.check_circle_outline):IconButton(onPressed:busy?null:()=>action('/sessions/${s['id']}','DELETE',confirm:true),icon:const Icon(Icons.logout))),
  TextButton(onPressed:busy?null:()=>action('/sessions/others','DELETE',confirm:true),child:const Text('Завершить все другие сеансы')),
+ if(widget.prefs?.experimental==true)Card(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Padding(padding:const EdgeInsets.all(16),child:Text('Экспериментальные настройки',style:TextStyle(color:Theme.of(context).colorScheme.primary))),for(final e in const {'video':'Видеосообщения','voice':'Голосовые сообщения','header':'Панель заголовка'}.entries)ListTile(title:Text(e.value),trailing:const Icon(Icons.chevron_right),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ExperimentalSettings(prefs:widget.prefs!,section:e.key))))])), 
  ]));
 }
