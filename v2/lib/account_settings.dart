@@ -12,6 +12,8 @@ import 'experimental_settings.dart';
 import 'premium.dart';
 import 'play_billing.dart';
 import 'stories.dart';
+import 'social_extras.dart';
+import 'nex_extras.dart';
 
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
@@ -101,6 +103,12 @@ class _AccountSettingsState extends State<AccountSettings> {
     TextField(controller:username,maxLength:32,decoration:const InputDecoration(labelText:'Username',prefixText:'@')),
     TextField(controller:bio,maxLength:250,maxLines:3,decoration:const InputDecoration(labelText:'О себе')),
     const Divider(height:40),
+    ListTile(leading:const Icon(Icons.badge_outlined),title:const Text('NEX ID и эмодзи-статус'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ProfileExtras(api:ProfileApi(widget.base,widget.token))))),
+    ListTile(leading:const Icon(Icons.people_outline),title:const Text('Близкие друзья'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>CloseFriendsScreen(api:ProfileApi(widget.base,widget.token))))),
+    ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('NEX Studio'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>NexStudio(prefs:widget.prefs)))),
+    ListTile(leading:const Icon(Icons.sports_esports),title:const Text('NEX Games'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames()))),
+    ListTile(leading:const Icon(Icons.security),title:const Text('Центр безопасности'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>SecurityCenter(api:ProfileApi(widget.base,widget.token),uid:profile['id'].toString())))),
+    ListTile(leading:const Icon(Icons.science_outlined),title:const Text('NEX Laboratory'),subtitle:const Text('Меню отладки и экспериментальные функции'),onTap:openDebug),
     Text('Мои истории',style:Theme.of(context).textTheme.titleLarge),
     StoryStrip(api:StoriesApi(ProfileApi(widget.base,widget.token)),owner:profile['id'].toString()),
     ListTile(leading:const Icon(Icons.workspace_premium,color:Color(0xff9673ee)),title:const Text('NEXUS Premium'),subtitle:Text(widget.prefs.premium?'Активна':r'$0.99 / месяц'),onTap:()async{await Navigator.push(context,MaterialPageRoute(builder:(_)=>PremiumScreen(billing:widget.billing,prefs:widget.prefs,base:widget.base,token:widget.token)));if(mounted)setState((){});}),
