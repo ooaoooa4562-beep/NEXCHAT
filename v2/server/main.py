@@ -68,9 +68,10 @@ class Login(BaseModel):
     email: EmailStr
     password: str = Field(max_length=128)
     cloud_password: str = Field(default="",max_length=128)
-def session(conn, uid):
+    device_name: str = Field(default="NEXCHAT",max_length=80)
+def session(conn, uid, device_name="NEXCHAT"):
     token = secrets.token_urlsafe(48)
-    conn.execute("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (%s,%s,%s)",(digest(token),uid,datetime.now(timezone.utc)+timedelta(days=7)))
+    conn.execute("INSERT INTO sessions(token_hash,user_id,expires_at,device_name) VALUES (%s,%s,%s,%s)",(digest(token),uid,datetime.now(timezone.utc)+timedelta(days=7),device_name))
     return {"access_token":token,"token_type":"bearer"}
 @app.get("/health")
 def health():
@@ -102,7 +103,7 @@ def login(data:Login):
             if not data.cloud_password: return {"cloud_password_required":True}
             try: ph.verify(row[3],data.cloud_password)
             except VerificationError: raise HTTPException(401,"Invalid credentials")
-        return session(conn,row[0])
+        return session(conn,row[0],data.device_name)
 @app.get("/auth/me")
 def me(credentials=Depends(bearer)):
     with db() as conn:
@@ -139,10 +140,12 @@ def direct(data:Direct, credentials=Depends(bearer)):
         target=conn.execute("SELECT id FROM users WHERE username=%s AND email_verified",(data.username,)).fetchone()
         if not target or target[0]==uid: raise HTTPException(404,"User not found")
         other=target[0]
+        if blocked(conn,uid,other): raise HTTPException(403,"Messaging unavailable")
         pair=":".join(sorted([str(uid),str(other)]))
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(pair,))
         existing=conn.execute("SELECT chat_id FROM chat_members GROUP BY chat_id HAVING count(*)=2 AND count(*) FILTER (WHERE user_id IN (%s,%s))=2",(uid,other)).fetchone()
         if existing: return {"id":str(existing[0])}
+        if conn.execute("SELECT message_permission FROM users WHERE id=%s",(other,)).fetchone()[0]!="all": raise HTTPException(403,"Messaging unavailable")
         chat=conn.execute("INSERT INTO chats DEFAULT VALUES RETURNING id").fetchone()[0]
         conn.execute("INSERT INTO chat_members(chat_id,user_id) VALUES (%s,%s),(%s,%s)",(chat,uid,chat,other))
         return {"id":str(chat)}
@@ -151,7 +154,7 @@ def chats(credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         with conn.cursor(row_factory=dict_row) as cur:
-            return cur.execute("SELECT c.id,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,u.avatar AS avatar,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
+            return cur.execute("SELECT c.id,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') THEN u.bio END AS bio,u.id AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
 def history(token,chat):
     with db() as conn:
         uid=identify(conn,token)
@@ -167,6 +170,8 @@ def send(chat:UUID,data:Message,credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         member(conn,uid,chat)
+        others=conn.execute("SELECT u.id,u.message_permission FROM users u JOIN chat_members m ON m.user_id=u.id WHERE m.chat_id=%s AND u.id<>%s",(chat,uid)).fetchall()
+        if any(blocked(conn,uid,o[0]) or o[1]=="none" for o in others): raise HTTPException(403,"Messaging unavailable")
         validate_envelope(data.body)
         row=conn.execute("INSERT INTO messages(chat_id,sender_id,body) VALUES (%s,%s,%s) RETURNING id",(chat,uid,data.body)).fetchone()
         return {"id":str(row[0])}
@@ -320,3 +325,72 @@ def update_cloud(data:CloudPasswordUpdate,credentials=Depends(bearer)):
         conn.execute("UPDATE users SET cloud_password_hash=%s WHERE id=%s",(ph.hash(data.new_cloud) if data.new_cloud else None,uid))
         conn.execute("DELETE FROM sessions WHERE user_id=%s AND token_hash<>%s",(uid,digest(credentials.credentials)))
     return {"ok":True,"enabled":bool(data.new_cloud)}
+
+from typing import Literal
+Visibility = Literal["all","chats","none"]
+class PrivacyUpdate(BaseModel):
+    avatar_visibility: Visibility
+    bio_visibility: Visibility
+    message_permission: Visibility
+
+def blocked(conn,a,b):
+    return conn.execute("SELECT 1 FROM blocked_users WHERE (owner_id=%s AND target_id=%s) OR (owner_id=%s AND target_id=%s)",(a,b,b,a)).fetchone() is not None
+
+@app.get("/privacy")
+def privacy(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("SELECT avatar_visibility,bio_visibility,message_permission FROM users WHERE id=%s",(uid,)).fetchone()
+        return dict(zip(("avatar_visibility","bio_visibility","message_permission"),row))
+
+@app.put("/privacy")
+def change_privacy(data:PrivacyUpdate,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        conn.execute("UPDATE users SET avatar_visibility=%s,bio_visibility=%s,message_permission=%s WHERE id=%s",(data.avatar_visibility,data.bio_visibility,data.message_permission,uid))
+    return {"ok":True}
+
+@app.get("/privacy/blocked")
+def blocked_list(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        with conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute("SELECT u.id,u.username FROM blocked_users b JOIN users u ON u.id=b.target_id WHERE b.owner_id=%s ORDER BY u.username",(uid,)).fetchall()
+
+@app.put("/privacy/blocked/{username}")
+def add_block(username:str,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("SELECT id FROM users WHERE username=%s AND email_verified",(username,)).fetchone()
+        if not row or row[0]==uid: raise HTTPException(404,"User not found")
+        conn.execute("INSERT INTO blocked_users(owner_id,target_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",(uid,row[0]))
+    return {"ok":True}
+
+@app.delete("/privacy/blocked/{target}")
+def remove_block(target:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        conn.execute("DELETE FROM blocked_users WHERE owner_id=%s AND target_id=%s",(uid,target))
+    return {"ok":True}
+
+@app.get("/sessions")
+def sessions(credentials=Depends(bearer)):
+    with db() as conn:
+        token=digest(credentials.credentials)
+        uid=identify(conn,credentials.credentials)
+        with conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute("SELECT public_id AS id,device_name,created_at,expires_at,token_hash=%s AS current FROM sessions WHERE user_id=%s AND expires_at>now() ORDER BY current DESC,created_at DESC",(token,uid)).fetchall()
+
+@app.delete("/sessions/others")
+def revoke_others(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        conn.execute("DELETE FROM sessions WHERE user_id=%s AND token_hash<>%s",(uid,digest(credentials.credentials)))
+    return {"ok":True}
+
+@app.delete("/sessions/{target}")
+def revoke_session(target:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        conn.execute("DELETE FROM sessions WHERE user_id=%s AND public_id=%s AND token_hash<>%s",(uid,target,digest(credentials.credentials)))
+    return {"ok":True}
