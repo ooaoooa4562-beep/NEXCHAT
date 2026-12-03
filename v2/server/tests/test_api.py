@@ -274,3 +274,29 @@ def test_premium_limits_expiration_and_reply_cooldown(api):
         conn.execute("UPDATE users SET premium_until=now()-interval '1 second' WHERE id=%s",(uid,))
     assert api.get("/premium",headers=a).json()["active"] is False
     assert api.post(path,headers=a,json=body(alice,key,3000)).status_code==413
+
+
+def test_google_play_entitlement(api, monkeypatch):
+    from cryptography.fernet import Fernet
+    from datetime import datetime, timedelta, timezone
+    import play_billing as play
+    uid,token=account("play_alice")
+    other,other_token=account("play_bob")
+    monkeypatch.setenv("GOOGLE_PLAY_TOKEN_KEY",Fernet.generate_key().decode())
+    expiry=datetime.now(timezone.utc)+timedelta(days=30)
+    data={"externalAccountIdentifiers":{"obfuscatedExternalAccountId":play.account_id(uid)},
+          "subscriptionState":"SUBSCRIPTION_STATE_ACTIVE",
+          "lineItems":[{"productId":play.PRODUCT,"offerDetails":{"basePlanId":play.BASE_PLAN},"expiryTime":expiry.isoformat()}]}
+    monkeypatch.setattr(play,"verify",lambda purchase,owner:play.inspect_purchase(data,owner))
+    body={"purchase_token":"test_purchase_token_123"}
+    path="/premium/google-play/verify"
+    assert api.post(path,headers=auth(other_token),json=body).status_code==403
+    assert api.post(path,headers=auth(token),json=body).json()["active"] is True
+    assert api.get("/premium",headers=auth(token)).json()["active"] is True
+    assert api.post(path,headers=auth(token),json=body).status_code==200
+    with main.db() as conn:
+        row=conn.execute("SELECT token_cipher FROM google_play_subscriptions WHERE user_id=%s",(uid,)).fetchone()
+        assert body["purchase_token"].encode() not in bytes(row[0])
+    data["subscriptionState"]="SUBSCRIPTION_STATE_ON_HOLD"
+    assert api.post(path,headers=auth(token),json=body).json()["active"] is False
+    assert api.get("/premium",headers=auth(token)).json()["active"] is False
