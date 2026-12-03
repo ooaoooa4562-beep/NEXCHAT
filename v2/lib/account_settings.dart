@@ -1,0 +1,94 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
+import 'package:image/image.dart' as img;
+import 'local_lock.dart';
+
+class AccountSettings extends StatefulWidget {
+  final Map<String,dynamic> profile;
+  final String token, base;
+  const AccountSettings({super.key,required this.profile,required this.token,required this.base});
+  @override State<AccountSettings> createState()=>_AccountSettingsState();
+}
+class _AccountSettingsState extends State<AccountSettings> {
+  late final TextEditingController first,last,bio,username;
+  late Map<String,dynamic> profile;
+  String? avatar;
+  bool busy=false;
+  String? error;
+  @override void initState(){
+    super.initState();
+    profile=Map.of(widget.profile);
+    first=TextEditingController(text:profile['first_name']??'');
+    last=TextEditingController(text:profile['last_name']??'');
+    bio=TextEditingController(text:profile['bio']??'');
+    username=TextEditingController(text:profile['username']??'');
+    avatar=profile['avatar'] as String?;
+  }
+  @override void dispose(){first.dispose();last.dispose();bio.dispose();username.dispose();super.dispose();}
+  Future<Map<String,dynamic>> api(String path,{Map<String,dynamic>? body}) async {
+    final uri=Uri.parse('${widget.base}$path');
+    final headers={'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
+    final r=await (body==null?http.get(uri,headers:headers):http.put(uri,headers:headers,body:jsonEncode(body))).timeout(const Duration(seconds:45));
+    if(r.statusCode!=200)throw Exception(switch(r.statusCode){401=>'Неверный пароль или сессия истекла',409=>'Username уже занят',422=>'Проверьте данные',429=>'Слишком много попыток',_=>'Ошибка сервера'});
+    return Map<String,dynamic>.from(jsonDecode(r.body));
+  }
+  Future<void> pick() async {
+    if(busy)return;
+    try {
+      final file=await ImagePicker().pickImage(source:ImageSource.gallery,maxWidth:512,maxHeight:512,imageQuality:75);
+      if(file==null)return;
+      if(await file.length()>8*1024*1024)throw Exception('Выберите изображение до 8 МБ');
+      final decoded=img.decodeImage(await file.readAsBytes());
+      if(decoded==null)throw Exception('Неподдерживаемое изображение');
+      final resized=img.copyResize(decoded,width:160,height:160,maintainAspect:true);
+      final data=base64Encode(img.encodeJpg(resized,quality:65));
+      if(data.length>48000)throw Exception('Слишком большой файл');
+      if(mounted)setState(()=>avatar=data);
+    }catch(e){if(mounted)setState(()=>error=e.toString());}
+  }
+  Future<void> save() async {
+    if(busy)return;
+    setState((){busy=true;error=null;});
+    try {
+      await api('/profile/me',body:{'first_name':first.text.trim(),'last_name':last.text.trim(),'bio':bio.text.trim(),'username':username.text.trim().replaceFirst(RegExp(r'^@'),''),'avatar':avatar});
+      final fresh=await api('/auth/me');
+      if(mounted)Navigator.pop(context,fresh);
+    }catch(e){if(mounted)setState(()=>error=e.toString());}
+    finally{if(mounted)setState(()=>busy=false);}
+  }
+  Future<void> cloud() async {
+    final enabled=profile['cloud_password_enabled']==true;
+    final p=TextEditingController(), old=TextEditingController(), next=TextEditingController(), confirm=TextEditingController();
+    bool remove=false;
+    final result=await showDialog<Map<String,dynamic>>(context:context,builder:(context)=>StatefulBuilder(builder:(context,setDialog)=>AlertDialog(title:const Text('Облачный пароль'),content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+      TextField(controller:p,obscureText:true,decoration:const InputDecoration(labelText:'Пароль аккаунта')),
+      if(enabled)TextField(controller:old,obscureText:true,decoration:const InputDecoration(labelText:'Текущий облачный пароль')),
+      if(enabled)CheckboxListTile(value:remove,onChanged:(v)=>setDialog(()=>remove=v??false),title:const Text('Отключить облачный пароль')),
+      if(!remove)...[TextField(controller:next,obscureText:true,decoration:const InputDecoration(labelText:'Новый пароль (от 12 символов)')),TextField(controller:confirm,obscureText:true,decoration:const InputDecoration(labelText:'Повторите пароль'))]
+    ])),actions:[TextButton(onPressed:()=>Navigator.pop(context),child:const Text('Отмена')),FilledButton(onPressed:(){if(p.text.isEmpty||(!remove&&(next.text.length<12||next.text!=confirm.text)))return;Navigator.pop(context,{'password':p.text,'current_cloud':old.text,'new_cloud':remove?'':next.text});},child:const Text('Сохранить'))])));
+    p.dispose();old.dispose();next.dispose();confirm.dispose();
+    if(result==null||!mounted)return;
+    setState((){busy=true;error=null;});
+    try{final r=await api('/auth/cloud-password',body:result);if(mounted)setState(()=>profile['cloud_password_enabled']=r['enabled']);}
+    catch(e){if(mounted)setState(()=>error=e.toString());}
+    finally{if(mounted)setState(()=>busy=false);}
+  }
+  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Настройки NEXCHAT')),body:ListView(padding:const EdgeInsets.all(20),children:[
+    Center(child:CircleAvatar(radius:48,backgroundImage:avatar==null?null:MemoryImage(base64Decode(avatar!)),child:avatar==null?const Icon(Icons.person,size:48):null)),
+    Center(child:TextButton(onPressed:busy?null:pick,child:const Text('Выбрать фотографию'))),
+    if(avatar!=null)TextButton(onPressed:busy?null:()=>setState(()=>avatar=null),child:const Text('Удалить фотографию')),
+    TextField(controller:first,maxLength:64,decoration:const InputDecoration(labelText:'Имя')),
+    TextField(controller:last,maxLength:64,decoration:const InputDecoration(labelText:'Фамилия')),
+    TextField(controller:username,maxLength:32,decoration:const InputDecoration(labelText:'Username',prefixText:'@')),
+    TextField(controller:bio,maxLength:250,maxLines:3,decoration:const InputDecoration(labelText:'О себе')),
+    FilledButton(onPressed:busy?null:save,child:const Text('Сохранить профиль')),
+    const Divider(height:40),
+    Text('Конфиденциальность и безопасность',style:Theme.of(context).textTheme.titleLarge),
+    ListTile(leading:const Icon(Icons.cloud_outlined),title:const Text('Облачный пароль'),subtitle:Text(profile['cloud_password_enabled']==true?'Включён':'Выключен'),onTap:busy?null:cloud),
+    ListTile(leading:const Icon(Icons.pin_outlined),title:const Text('Код-пароль приложения'),subtitle:const Text('Локальная блокировка'),onTap:busy?null:()=>configurePin(context,profile['id'].toString())),
+    if(error!=null)Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
+    if(busy)const LinearProgressIndicator(),
+  ]));
+}
