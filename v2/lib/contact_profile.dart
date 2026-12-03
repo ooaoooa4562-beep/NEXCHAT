@@ -5,6 +5,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'profile_music.dart';
 import 'attachments.dart';
 import 'stories.dart';
+import 'personal_channel.dart';
 
 class ContactProfile extends StatefulWidget {
  final ProfileApi api;
@@ -129,6 +130,7 @@ class _ContactProfileState extends State<ContactProfile>{
     ListTile(title:Text('@${p['username']}'),subtitle:const Text('Имя пользователя'),trailing:IconButton(onPressed:qr,icon:const Icon(Icons.qr_code)),onTap:p['hide_copy']==true?null:()=>action('share')),
     if(p['auto_delete_seconds']!=0)ListTile(leading:const Icon(Icons.timer_outlined),title:const Text('Автоудаление включено'),subtitle:Text('${(p['auto_delete_seconds'] as int)~/3600} ч. для новых сообщений'),onTap:()=>action('timer'))
    ])),
+   ListTile(leading:const Icon(Icons.campaign_outlined),title:const Text('Личный канал'),trailing:const Icon(Icons.chevron_right),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PersonalChannelScreen(api:widget.api,owner:p['id'].toString())))),
    const SizedBox(height:16),
    SingleChildScrollView(scrollDirection:Axis.horizontal,child:Row(children:[for(var i=0;i<tabs.length;i++)Padding(padding:const EdgeInsets.only(right:6),child:ChoiceChip(label:Text(tabs[i]),selected:tab==i,onSelected:(_)=>chooseTab(i)))])),
    if(tab==0)...[const Text('Активные истории'),StoryStrip(key:ValueKey(p['id']),api:StoriesApi(widget.api),owner:p['id'].toString(),composer:false),const Text('Закреплённые истории'),StoryStrip(key:ValueKey('featured-${p['id']}'),api:StoriesApi(widget.api),owner:p['id'].toString(),composer:false,mode:'featured')],
