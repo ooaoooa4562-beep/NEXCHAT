@@ -203,16 +203,16 @@ import base64, json
 def issue_verification(conn, uid, email):
     from urllib.request import Request as UrlRequest, urlopen
     from urllib.error import URLError
-    required=("BREVO_API_KEY","BREVO_FROM_EMAIL")
+    required=("RESEND_API_KEY",)
     if not all(os.environ.get(k) for k in required):
         raise HTTPException(503,"Email service not configured")
     token=secrets.token_urlsafe(32)
     conn.execute("INSERT INTO email_verifications(user_id,token_hash,expires_at) VALUES (%s,%s,now()+interval '30 minutes') ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at",(uid,digest(token)))
-    payload={"sender":{"name":"NEXCHAT","email":os.environ["BREVO_FROM_EMAIL"]},"to":[{"email":str(email)}],"subject":"NEXCHAT email verification","textContent":"Your verification code (valid 30 minutes): "+token}
-    request=UrlRequest("https://api.brevo.com/v3/smtp/email",data=json.dumps(payload).encode(),headers={"api-key":os.environ["BREVO_API_KEY"],"Content-Type":"application/json","Accept":"application/json"},method="POST")
+    payload={"from":os.environ.get("RESEND_FROM_EMAIL","NEXCHAT <onboarding@resend.dev>"),"to":[str(email)],"subject":"NEXCHAT email verification","text":"Your verification code (valid 30 minutes): "+token}
+    request=UrlRequest("https://api.resend.com/emails",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+os.environ["RESEND_API_KEY"],"User-Agent":"NEXCHAT/2.0","Content-Type":"application/json","Accept":"application/json"},method="POST")
     try:
         with urlopen(request,timeout=15) as response:
-            if response.status != 201: raise HTTPException(503,"Email delivery unavailable")
+            if response.status not in (200,201): raise HTTPException(503,"Email delivery unavailable")
     except (URLError,OSError):
         raise HTTPException(503,"Email delivery unavailable")
 class Verify(BaseModel):
