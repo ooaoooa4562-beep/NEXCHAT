@@ -123,3 +123,84 @@ jobs:
             v2/build/installer/*.exe
             v2/build/windows/x64/runner/Release/
           if-no-files-found: error
+
+
+  android-qa:
+    runs-on: ubuntu-latest
+    needs: [android]
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: local-ci-test
+          POSTGRES_DB: nexchat_qa
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      NEXCHAT_TEST_DATABASE_URL: postgresql://postgres:local-ci-test@localhost:5432/nexchat_qa
+      DATABASE_URL: postgresql://postgres:local-ci-test@localhost:5432/nexchat_qa
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexchat-v2-resolved-lockfile
+          path: v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexchat-v2-android-debug
+          path: v2/qa-artifact
+      - run: flutter pub get --enforce-lockfile
+      - run: pip install -r server/requirements-test.txt
+      - name: Prepare isolated TLS backend
+        run: |
+          python server/tests/qa_seed.py
+          mkdir -p qa-report
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=NEXCHAT CI' -addext 'subjectAltName=IP:10.0.2.2,IP:127.0.0.1' -keyout /tmp/nexqa.key -out /tmp/nexqa.crt
+          nohup python -m uvicorn main:app --app-dir server --host 0.0.0.0 --port 8443 --ssl-keyfile /tmp/nexqa.key --ssl-certfile /tmp/nexqa.crt >qa-report/backend.log 2>&1 &
+          for i in $(seq 1 40); do
+            if curl --silent --fail --cacert /tmp/nexqa.crt https://127.0.0.1:8443/health; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Enable KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          working-directory: v2
+          script: bash qa_android.sh
+      - name: Check actual encrypted rows and favorite in isolated database
+        run: |
+          python - <<'PY'
+          import os, psycopg, json
+          with psycopg.connect(os.environ['DATABASE_URL']) as c:
+              rows=c.execute("SELECT body FROM messages ORDER BY created_at").fetchall()
+              assert len(rows)==2, len(rows)
+              for (body,) in rows:
+                  assert 'QA encrypted' not in body
+                  assert json.loads(body)['v']==2
+              assert c.execute("SELECT count(*) FROM message_preferences WHERE saved").fetchone()[0]==1
+          print("QA: two ciphertext rows and persisted favorite verified")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nexchat-android-qa-report
+          path: v2/qa-report
+          if-no-files-found: warn
