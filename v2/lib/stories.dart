@@ -10,12 +10,14 @@ import 'package:video_player/video_player.dart';
 import 'attachments.dart';
 import 'profile_music.dart';
 import 'social_extras.dart';
+import 'profile_tools.dart';
+import 'package:image/image.dart' as img;
 
 class StoriesApi {
  final ProfileApi api;
  const StoriesApi(this.api);
- Future<List<Map<String,dynamic>>> feed({String? owner}) async {
-  final r=await http.get(api.uri('/stories',owner==null?null:{'owner':owner}),headers:api.headers).timeout(const Duration(seconds:20));
+ Future<List<Map<String,dynamic>>> feed({String? owner,String mode='active'}) async {
+  final r=await http.get(api.uri('/stories',{'mode':mode,if(owner!=null)'owner':owner}),headers:api.headers).timeout(const Duration(seconds:20));
   if(r.statusCode!=200)throw StateError('Истории недоступны');
   return (jsonDecode(r.body) as List).map((x)=>Map<String,dynamic>.from(x as Map)).toList();
  }
@@ -65,6 +67,19 @@ class _StoryComposerState extends State<StoryComposer>{
   }catch(_){if(mounted)setState(()=>error='Не удалось открыть файл. Максимум 8 МиБ.');}
   finally{if(mounted)setState(()=>busy=false);}
  }
+ Future<void> filter(String effect)async{
+  if(busy||kind!='photo'||bytes==null)return;
+  setState(()=>busy=true);
+  try{
+   final source=img.decodeImage(bytes!);
+   if(source==null||source.width*source.height>12000000)throw StateError('Image too large');
+   final result=effect=='gray'?img.grayscale(source):img.adjustColor(source,saturation:1.35,contrast:1.15);
+   final encoded=img.encodeJpg(result,quality:85);
+   if(encoded.length>maxAttachmentBytes)throw StateError('Image too large');
+   if(mounted)setState(()=>bytes=Uint8List.fromList(encoded));
+  }catch(_){if(mounted)setState(()=>error='Не удалось применить фильтр');}
+  finally{if(mounted)setState(()=>busy=false);}
+ }
  Future<void> publish()async{
   if(busy||(kind=='text'&&caption.text.trim().isEmpty))return;
   setState(()=>busy=true);
@@ -74,6 +89,7 @@ class _StoryComposerState extends State<StoryComposer>{
  }
  @override Widget build(BuildContext context)=>PopScope(canPop:!busy,child:Scaffold(appBar:AppBar(title:const Text('Новая история')),body:ListView(padding:const EdgeInsets.all(20),children:[
   if(kind=='photo'&&bytes!=null)Image.memory(bytes!,height:240,fit:BoxFit.contain,errorBuilder:(_,e,s)=>const Text('Фото не открывается')),
+  if(kind=='photo'&&bytes!=null)Wrap(spacing:8,children:[ActionChip(label:const Text('Ч/Б'),onPressed:busy?null:()=>filter('gray')),ActionChip(label:const Text('Насыщенность'),onPressed:busy?null:()=>filter('color'))]),
   if(kind=='video')const ListTile(leading:Icon(Icons.movie),title:Text('MP4 выбрано')),
   Wrap(spacing:8,children:[ChoiceChip(label:const Text('Текст'),selected:kind=='text',onSelected:busy?null:(_)=>setState((){kind='text';bytes=null;})),ActionChip(label:const Text('Фото'),onPressed:busy?null:()=>pick(false)),ActionChip(label:const Text('Видео'),onPressed:busy?null:()=>pick(true))]),
   TextField(controller:caption,maxLength:500,maxLines:5,decoration:const InputDecoration(labelText:'Текст или подпись')),
@@ -90,7 +106,9 @@ class StoryStrip extends StatefulWidget {
  final StoriesApi api;
  final String? owner;
  final bool composer;
- const StoryStrip({super.key,required this.api,this.owner,this.composer=true});
+ final String mode;
+ final Future<void> Function(Map<String,dynamic>)? reply;
+ const StoryStrip({super.key,required this.api,this.owner,this.composer=true,this.mode='active',this.reply});
  @override State<StoryStrip> createState()=>_StoryStripState();
 }
 class _StoryStripState extends State<StoryStrip>{
@@ -102,18 +120,18 @@ class _StoryStripState extends State<StoryStrip>{
  @override void dispose(){timer?.cancel();super.dispose();}
  Future<void> load()async{
   if(loading)return;loading=true;
-  try{final rows=await widget.api.feed(owner:widget.owner);if(mounted)setState((){stories=rows;error=null;});}
+  try{final rows=await widget.api.feed(owner:widget.owner,mode:widget.mode);if(mounted)setState((){stories=rows;error=null;});}
   catch(_){if(mounted)setState(()=>error='Истории недоступны');}
   finally{loading=false;}
  }
  Future<void> compose()async{await Navigator.push<bool>(context,MaterialPageRoute(builder:(_)=>StoryComposer(api:widget.api)));if(mounted)await load();}
  Future<void> view(List<Map<String,dynamic>> rows)async{
-  await Navigator.push(context,MaterialPageRoute(builder:(_)=>StoryViewer(api:widget.api,stories:rows.reversed.toList())));
+  await Navigator.push(context,MaterialPageRoute(builder:(_)=>StoryViewer(api:widget.api,stories:rows.reversed.toList(),reply:widget.reply)));
   if(mounted)await load();
  }
  @override Widget build(BuildContext context){
   final grouped=<String,List<Map<String,dynamic>>>{};
-  for(final s in stories){final expiry=DateTime.tryParse(s['expires_at'].toString());if(expiry==null||!expiry.isAfter(DateTime.now()))continue;grouped.putIfAbsent(s['user_id'].toString(),()=>[]).add(s);}
+  for(final s in stories){final expiry=DateTime.tryParse(s['expires_at'].toString());if(widget.mode=='active'&&(expiry==null||!expiry.isAfter(DateTime.now())))continue;grouped.putIfAbsent(s['user_id'].toString(),()=>[]).add(s);}
   return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
    if(error!=null)TextButton(onPressed:load,child:Text(error!)),
    SizedBox(height:104,child:ListView(scrollDirection:Axis.horizontal,padding:const EdgeInsets.all(8),children:[
@@ -132,7 +150,8 @@ class _StoryStripState extends State<StoryStrip>{
 class StoryViewer extends StatefulWidget {
  final StoriesApi api;
  final List<Map<String,dynamic>> stories;
- const StoryViewer({super.key,required this.api,required this.stories});
+ final Future<void> Function(Map<String,dynamic>)? reply;
+ const StoryViewer({super.key,required this.api,required this.stories,this.reply});
  @override State<StoryViewer> createState()=>_StoryViewerState();
 }
 class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
@@ -157,7 +176,7 @@ class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
   await cleanup();
   try{
    final expires=DateTime.parse(story['expires_at'].toString());
-   if(!expires.isAfter(DateTime.now()))throw StateError('История истекла');
+   if(!expires.isAfter(DateTime.now())&&story['featured']!=true&&!(story['own']==true&&story['archived']==true))throw StateError('История истекла');
    if(story['kind']!='text'){
     final b=await widget.api.media(id);
     if(!mounted||g!=generation)return;
@@ -203,10 +222,23 @@ class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
   catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Список недоступен')));}
   finally{if(mounted&&!paused&&story['kind']!='video')schedule();}
  }
+ Future<void> questions()async{
+  timer?.cancel();if(video!=null)await video!.pause();if(!mounted)return;setState(()=>paused=true);
+  await showModalBottomSheet(context:context,isScrollControlled:true,builder:(_)=>StoryQuestions(api:widget.api.api,id:id,own:story['own']==true));
+ }
+ Future<void> retention(String action)async{
+  final archived=action=='archive'?story['archived']!=true:story['archived']==true;
+  final featured=action=='feature'?story['featured']!=true:story['featured']==true;
+  final yes=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(title:const Text('Сохранение истории'),content:Text(featured?'Закреплённая история останется в профиле для выбранной аудитории после 24 часов.':'Архив доступен только вам, кроме историй, закреплённых в профиле. Если оба параметра отключены, истёкшая история будет удалена.'),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Подтвердить'))]));
+  if(yes!=true||!mounted)return;
+  try{await widget.api.action(id,'/retention',method:'PUT',body:{'archived':archived,'featured':featured});if(mounted)Navigator.pop(context);}
+  catch(_){if(mounted)setState(()=>error='Не удалось изменить сохранение');}
+ }
  Future<void> menu(String action)async{
   timer?.cancel();if(video!=null)await video!.pause();
   if(!mounted)return;
-  if(action=='delete'){
+  if(action=='archive'||action=='feature'){await retention(action);}
+  else if(action=='delete'){
    final yes=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(title:const Text('Удалить историю?'),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Удалить'))]));
    if(yes==true&&mounted){try{await widget.api.action(id,'',method:'DELETE');if(mounted)Navigator.pop(context);return;}catch(_){if(mounted)setState(()=>error='Удаление не удалось');}}
   }else if(action=='report'){
@@ -216,7 +248,7 @@ class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
   if(mounted)setState(()=>paused=true);
  }
  @override void dispose(){generation++;WidgetsBinding.instance.removeObserver(this);unawaited(cleanup());super.dispose();}
- @override Widget build(BuildContext context)=>Scaffold(backgroundColor:Colors.black,appBar:AppBar(backgroundColor:Colors.black,foregroundColor:Colors.white,title:Text('@${story['username']}'),actions:[if(!busy&&error==null)IconButton(onPressed:pause,icon:Icon(paused?Icons.play_arrow:Icons.pause)),PopupMenuButton<String>(enabled:!busy,onSelected:menu,itemBuilder:(_)=>[if(story['own']==true)const PopupMenuItem(value:'delete',child:Text('Удалить'))else const PopupMenuItem(value:'report',child:Text('Пожаловаться'))])]),body:SafeArea(child:Column(children:[
+ @override Widget build(BuildContext context)=>Scaffold(backgroundColor:Colors.black,appBar:AppBar(backgroundColor:Colors.black,foregroundColor:Colors.white,title:Text('@${story['username']}'),actions:[if(!busy&&error==null)IconButton(onPressed:pause,icon:Icon(paused?Icons.play_arrow:Icons.pause)),PopupMenuButton<String>(enabled:!busy,onSelected:menu,itemBuilder:(_)=>[if(story['own']==true)...[const PopupMenuItem(value:'delete',child:Text('Удалить')),PopupMenuItem(value:'archive',child:Text(story['archived']==true?'Убрать из архива':'Сохранить в архив')),PopupMenuItem(value:'feature',child:Text(story['featured']==true?'Открепить от профиля':'Закрепить в профиле'))]else const PopupMenuItem(value:'report',child:Text('Пожаловаться'))])]),body:SafeArea(child:Column(children:[
  Row(children:[for(var i=0;i<widget.stories.length;i++)Expanded(child:Container(height:3,margin:const EdgeInsets.all(2),color:i<=index?Colors.white:Colors.white30))]),
  Expanded(child:Stack(children:[
  Positioned.fill(child:Center(child:busy?const CircularProgressIndicator():error!=null?Text(error!,style:const TextStyle(color:Colors.white)):story['kind']=='photo'&&bytes!=null?Image.memory(bytes!,fit:BoxFit.contain):video!=null&&video!.value.isInitialized?AspectRatio(aspectRatio:video!.value.aspectRatio,child:VideoPlayer(video!)):story['kind']=='video'?const Text('Просмотр видео доступен на Android',style:TextStyle(color:Colors.white)):Padding(padding:const EdgeInsets.all(24),child:Text(story['caption'].toString(),textAlign:TextAlign.center,style:const TextStyle(color:Colors.white,fontSize:28))))),
@@ -224,9 +256,9 @@ class _StoryViewerState extends State<StoryViewer> with WidgetsBindingObserver{
  Positioned(right:0,top:0,bottom:0,width:48,child:GestureDetector(behavior:HitTestBehavior.translucent,onTap:()=>move(1)))
  ])),
  if(!busy&&error==null&&story['kind']!='text')Padding(padding:const EdgeInsets.all(12),child:Text(story['caption'].toString(),style:const TextStyle(color:Colors.white))),
- if(!busy&&error==null)TextButton.icon(onPressed:polls,icon:const Icon(Icons.poll_outlined),label:const Text('Опрос')),
+ if(!busy&&error==null)Wrap(children:[TextButton.icon(onPressed:polls,icon:const Icon(Icons.poll_outlined),label:const Text('Опрос')),TextButton.icon(onPressed:questions,icon:const Icon(Icons.question_answer_outlined),label:const Text('Вопрос')),if(widget.reply!=null&&story['own']!=true)TextButton.icon(onPressed:()async{timer?.cancel();final reply=widget.reply!;final selected=Map<String,dynamic>.from(story);Navigator.pop(context);await reply(selected);},icon:const Icon(Icons.reply),label:const Text('Ответить в чате'))]),
  if(!busy&&error==null&&story['own']==true)TextButton.icon(onPressed:viewers,icon:const Icon(Icons.visibility),label:const Text('Просмотры')),
- if(!busy&&error==null&&story['own']!=true)Wrap(children:[for(final emoji in const ['❤️','🔥','👍','😂','😍'])TextButton(onPressed:()=>react(emoji),child:Text(emoji,style:TextStyle(fontSize:24,backgroundColor:reaction==emoji?Colors.white30:null)))]),
+ if(!busy&&error==null&&story['own']!=true)Wrap(children:[for(final emoji in const ['❤️','🔥','👍','😂','😍'])TextButton(onPressed:()=>react(emoji),child:AnimatedScale(scale:reaction==emoji?1.35:1,duration:const Duration(milliseconds:220),curve:Curves.easeOutBack,child:Text(emoji,style:TextStyle(fontSize:24,backgroundColor:reaction==emoji?Colors.white30:null))))]),
  Row(mainAxisAlignment:MainAxisAlignment.spaceBetween,children:[IconButton(onPressed:busy||index==0?null:()=>move(-1),icon:const Icon(Icons.chevron_left,color:Colors.white)),IconButton(onPressed:busy?null:()=>move(1),icon:const Icon(Icons.chevron_right,color:Colors.white))])
  ])));
 }
