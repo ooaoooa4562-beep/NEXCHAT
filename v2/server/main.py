@@ -29,6 +29,7 @@ async def session_maintenance():
     while True:
         try:
             await asyncio.to_thread(purge_expired_sessions)
+            await asyncio.to_thread(purge_expired_messages)
         except psycopg.Error:
             logging.getLogger("nexchat").warning("Expired session cleanup deferred")
         await asyncio.sleep(300)
@@ -202,7 +203,7 @@ def history(token, chat, before=None, saved=False, pinned=False):
                             THEN m.body END AS body
                 FROM messages m
                 LEFT JOIN message_preferences p ON p.message_id=m.id AND p.user_id=%s
-                WHERE m.chat_id=%s AND m.removed_at IS NULL AND NOT coalesce(p.hidden,false)
+                WHERE m.chat_id=%s AND m.removed_at IS NULL AND NOT coalesce(p.hidden,false) AND (m.expires_at IS NULL OR m.expires_at>now())
                   AND (NOT %s OR p.saved) AND (NOT %s OR m.pinned)
                   AND (%s::uuid IS NULL OR (m.created_at,m.id) < (
                       SELECT created_at,id FROM messages WHERE id=%s AND chat_id=%s))
@@ -231,7 +232,7 @@ def message_action(chat: UUID, message_id: UUID, data: MessageAction, credential
         lock_devices(conn, uid)
         bound_device(conn, token, uid)
         row = conn.execute("SELECT sender_id FROM messages WHERE chat_id=%s AND id=%s "
-                           "AND removed_at IS NULL FOR UPDATE", (chat, message_id)).fetchone()
+                           "AND removed_at IS NULL AND (expires_at IS NULL OR expires_at>now()) FOR UPDATE", (chat, message_id)).fetchone()
         if not row:
             raise HTTPException(404, "Message unavailable")
         if data.action == "remove":
@@ -276,7 +277,7 @@ def store_message(chat, envelope, token, attachment=None):
         device=bound_device(conn,token,uid)
         roster=active_roster(conn,chat)
         mid=validate_multi(envelope,chat,device,roster)
-        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id) VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,envelope,device["id"],mid)).fetchone()
+        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id,expires_at) VALUES (%s,%s,%s,%s,%s,(SELECT CASE WHEN auto_delete_seconds>0 THEN now()+auto_delete_seconds*interval '1 second' END FROM chats WHERE id=%s)) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,envelope,device["id"],mid,chat)).fetchone()
         if not row: raise HTTPException(409,"Duplicate encrypted message")
         if attachment is not None:
             used = conn.execute("""
@@ -732,7 +733,7 @@ def contact_profile(chat:UUID,credentials=Depends(bearer)):
                 FROM users WHERE id=%s""",(peer,)).fetchone()
         if denied: p.update(avatar=None,bio=None)
         pref=conn.execute("SELECT alias,muted,hide_copy FROM contact_preferences WHERE owner_id=%s AND peer_id=%s",(uid,peer)).fetchone()
-        p.update(alias=pref[0] if pref else "",muted=pref[1] if pref else False,hide_copy=pref[2] if pref else False,
+        p.update(auto_delete_seconds=conn.execute("SELECT auto_delete_seconds FROM chats WHERE id=%s",(chat,)).fetchone()[0],alias=pref[0] if pref else "",muted=pref[1] if pref else False,hide_copy=pref[2] if pref else False,
           blocked=bool(conn.execute("SELECT 1 FROM blocked_users WHERE owner_id=%s AND target_id=%s",(uid,peer)).fetchone()),
           tracks=[] if denied else profile_tracks(conn,peer))
         return p
@@ -825,4 +826,23 @@ def report_contact(chat:UUID,data:ContactReport,credentials=Depends(bearer)):
         peer=contact_peer(conn,uid,chat)
         if not allowed(("report",str(uid)),5,3600): raise HTTPException(429,"Report limit")
         conn.execute("INSERT INTO contact_reports(reporter_id,target_id,reason) VALUES (%s,%s,%s)",(uid,peer,data.reason))
+    return {"ok":True}
+
+def purge_expired_messages():
+    with db() as conn:
+        conn.execute("""WITH expired AS (SELECT id FROM messages WHERE expires_at<=now() AND removed_at IS NULL LIMIT 500 FOR UPDATE SKIP LOCKED),
+          cleared AS (DELETE FROM message_attachments WHERE message_id IN (SELECT id FROM expired))
+          UPDATE messages SET removed_at=now(),body='0',pinned=false WHERE id IN (SELECT id FROM expired)""")
+
+class AutoDelete(BaseModel):
+    seconds: Literal[0,86400,604800,2592000]
+
+@app.put("/chats/{chat}/auto-delete")
+def set_auto_delete(chat:UUID,data:AutoDelete,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        peer=contact_peer(conn,uid,chat)
+        bound_device(conn,credentials.credentials,uid)
+        if blocked(conn,uid,peer): raise HTTPException(403,"Chat unavailable")
+        conn.execute("UPDATE chats SET auto_delete_seconds=%s WHERE id=%s",(data.seconds,chat))
     return {"ok":True}
