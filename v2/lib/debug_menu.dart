@@ -48,7 +48,7 @@ class _DebugMenuState extends State<DebugMenu>{
       watch.stop();
       if(response.statusCode!=200)throw StateError('HTTP');
       final data=jsonDecode(response.body);
-      if(data is! Map||data['status']!='ok')throw StateError('Health response');
+      if(data is! Map||data['status']!='ok'||data['database']!='connected')throw StateError('Health response');
       final raw=data['revision'];
       final revision=raw is String&&RegExp(r'^[a-f0-9]{7,64}$').hasMatch(raw)?raw.substring(0,7):'не сообщается';
       p.recordDiagnostic('config.ok');
@@ -110,8 +110,8 @@ class _DebugMenuState extends State<DebugMenu>{
       flag('Video qualities debug',false,null)]),
     group('Calls',[item('Настройки звонков',null,sub:'Движок звонков пока не подключён')]),
     group('WebView',[
-      item('Очистить cookie WebView',null),flag('Включить отладку WebView',false,null),
-      flag('Adaptive browser colors',false,null),flag('Invoice Payment',false,null,sub:'Встроенный браузер и платежи не реализованы')]),
+      item('Очистить cookie WebView',null,sub:'Очистка cookie отдельно от других аккаунтов пока не реализована'),flag('Включить отладку WebView',false,null,sub:'Отключено для защиты данных веб-сеансов'),
+      flag('Adaptive browser colors',false,null),flag('Invoice Payment',false,null,sub:'Встроенный браузер есть; оплата через него не подключена')]),
     const Padding(padding:EdgeInsets.all(12),child:Text('Отладка не изменяет серверные права доступа, не отключает E2EE и не удаляет приватные ключи.'))
   ]));
 }
