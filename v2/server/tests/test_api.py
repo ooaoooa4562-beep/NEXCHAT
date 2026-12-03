@@ -546,3 +546,27 @@ def test_registration_email_rate_limit(api,monkeypatch):
     assert api.post("/auth/register",json=data).status_code==429
     assert api.post("/auth/resend",json=data).status_code==429
     assert len(sent)==5
+
+
+def test_registration_email_identity_and_bound_verification(api,monkeypatch):
+    import mail_bridge
+    monkeypatch.setenv("MAIL_PROVIDER","google")
+    codes=[]
+    monkeypatch.setattr(mail_bridge,"send",lambda email,token:codes.append((email,token)))
+    data={"email":"TestUser@EXAMPLE.org","username":"email_identity","password":"long test password"}
+    assert api.post("/auth/register",json=data).status_code==201
+    assert codes[0][0]=="testuser@example.org"
+    verification={"token":codes[0][1],"email":"testuser@example.org","password":data["password"]}
+    assert api.post("/auth/verify",json={**verification,"email":"wrong@example.org"}).status_code==400
+    assert api.post("/auth/verify",json={**verification,"password":"wrong test password"}).status_code==400
+    assert api.post("/auth/verify",json=verification).status_code==200
+    duplicate=api.post("/auth/register",json={**data,"email":"testuser@example.org"})
+    assert duplicate.status_code==409 and duplicate.json()["detail"]=="Email already verified"
+    result=api.post("/auth/resend",json=data)
+    assert result.status_code==200 and result.json()["already_verified"] is True
+    assert len(codes)==1
+    collision=api.post("/auth/register",json={**data,"email":"different@example.org"})
+    assert collision.status_code==409 and collision.json()["detail"]=="Username already taken"
+    assert api.post("/auth/login",json=data).status_code==200
+    with main.db() as conn:
+        assert conn.execute("SELECT count(*) FROM users WHERE email=%s",("testuser@example.org",)).fetchone()[0]==1
