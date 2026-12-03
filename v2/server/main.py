@@ -123,12 +123,26 @@ def health():
             "revision":os.environ.get("RENDER_GIT_COMMIT"),
             "resend_configured":bool(os.environ.get("RESEND_API_KEY")),
             "mail_provider":os.environ.get("MAIL_PROVIDER","resend")}
+def limit_verification_email(email):
+    if not allowed(("verification-email",digest(email.lower())),5,600):
+        raise HTTPException(429,"Too many verification attempts")
+
 @app.post("/auth/register",status_code=201)
 def register(data:Register):
+    email=data.email.lower()
+    limit_verification_email(email)
     try:
         with db() as conn:
-            uid=conn.execute("INSERT INTO users(email,username,password_hash) VALUES (%s,%s,%s) RETURNING id",(data.email.lower(),data.username,ph.hash(data.password))).fetchone()[0]
-            issue_verification(conn,uid,data.email)
+            # A pending registration may be restarted, but a verified account
+            # can never have its password or username changed by registration.
+            row=conn.execute("""INSERT INTO users(email,username,password_hash)
+                VALUES (%s,%s,%s)
+                ON CONFLICT(email) DO UPDATE SET username=excluded.username,
+                    password_hash=excluded.password_hash
+                WHERE NOT users.email_verified
+                RETURNING id""",(email,data.username,ph.hash(data.password))).fetchone()
+            if not row: raise HTTPException(409,"Account already exists")
+            issue_verification(conn,row[0],email)
             return {"verification_required":True}
     except UniqueViolation:
         raise HTTPException(409,"Account already exists")
@@ -418,14 +432,22 @@ class Verify(BaseModel):
 @app.post("/auth/verify")
 def verify(data:Verify):
     with db() as conn:
-        row=conn.execute("DELETE FROM email_verifications WHERE token_hash=%s AND expires_at>now() RETURNING user_id",(digest(data.token),)).fetchone()
+        token_hash=digest(data.token)
+        # Lock the user first, just like register/resend. Re-check the token
+        # after acquiring the lock so a superseded code cannot verify new credentials.
+        row=conn.execute("""SELECT u.id FROM users u JOIN email_verifications v ON v.user_id=u.id
+            WHERE v.token_hash=%s AND v.expires_at>now() AND NOT u.email_verified
+            FOR UPDATE OF u""",(token_hash,)).fetchone()
         if not row: raise HTTPException(400,"Invalid or expired code")
+        used=conn.execute("DELETE FROM email_verifications WHERE user_id=%s AND token_hash=%s AND expires_at>now() RETURNING user_id",(row[0],token_hash)).fetchone()
+        if not used: raise HTTPException(400,"Invalid or expired code")
         conn.execute("UPDATE users SET email_verified=true WHERE id=%s",(row[0],))
     return {"ok":True}
 @app.post("/auth/resend")
 def resend(data:Login):
+    limit_verification_email(data.email)
     with db() as conn:
-        row=conn.execute("SELECT id,password_hash,email_verified FROM users WHERE email=%s",(data.email.lower(),)).fetchone()
+        row=conn.execute("SELECT id,password_hash,email_verified FROM users WHERE email=%s FOR UPDATE",(data.email.lower(),)).fetchone()
         try:
             ph.verify(row[1] if row else DUMMY_HASH,data.password)
         except VerificationError:
