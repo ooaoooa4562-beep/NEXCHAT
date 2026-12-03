@@ -16,6 +16,7 @@ import 'play_billing.dart';
 import 'stories.dart';
 import 'nex_extras.dart';
 import 'nex_ai.dart';
+import 'nex_dictation.dart';
 import 'chat_appearance.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
@@ -152,6 +153,15 @@ class _LiveChatState extends State<LiveChat>{
    if(!mounted||disposed||!widget.prefs.autoReply||!widget.prefs.premium||verifiedRoster!=roster||WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed||ModalRoute.of(context)?.isCurrent!=true)return;
    await http.post(Uri.parse('$base$path/messages'),headers:headers,body:jsonEncode({'body':envelope})).timeout(const Duration(seconds:30));
   }catch(_){}finally{replyBusy=false;}
+ }
+ Future<void> dictate() async {
+  if(!draftReady||sending||disposed)return;
+  final original=input.value;
+  final words=await openDictation(context);
+  if(!mounted||disposed||words==null||input.text!=original.text||sending)return;
+  final next=insertDictation(original,words);
+  if(!dictationFits(next,widget.prefs.textLimit)){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Текст превышает лимит сообщения')));return;}
+  input.value=next;
  }
  Future<void> editWithAi() async {
   if(!draftReady||sending)return;
@@ -456,7 +466,7 @@ class _LiveChatState extends State<LiveChat>{
  ])),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send()))]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:sending||!draftReady?null:send,icon:const Icon(Icons.send)))])))
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send())),if(Platform.isAndroid)NexDictationButton(onPressed:draftReady&&!sending?dictate:null,color:composerText)]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:sending||!draftReady?null:send,icon:const Icon(Icons.send)))])))
  ]));
  }
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
