@@ -1,0 +1,67 @@
+name: NEXCHAT Telegram experimental APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android-tdlib:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate application credentials
+        env:
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          [[ "$TG_API_ID" =~ ^[1-9][0-9]*$ ]] && [[ "$TG_API_HASH" =~ ^[a-fA-F0-9]{32}$ ]] || {
+            echo "Configure TELEGRAM_API_ID and TELEGRAM_API_HASH repository secrets first."
+            exit 1
+          }
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build pinned upstream TDLib JSON library
+        env:
+          TD_COMMIT: bc9c263e2bfee06aaab41e82db51a103376030bc
+          NDK_VERSION: 28.2.13676358
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gperf php-cli ninja-build build-essential libssl-dev zlib1g-dev perl wget
+          sdkmanager "ndk;$NDK_VERSION" "cmake;3.22.1" "platforms;android-34"
+          git init "$RUNNER_TEMP/td"
+          git -C "$RUNNER_TEMP/td" remote add origin https://github.com/tdlib/td.git
+          git -C "$RUNNER_TEMP/td" fetch --depth 1 origin "$TD_COMMIT"
+          git -C "$RUNNER_TEMP/td" checkout --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/td/example/android"
+          # Android NDK 28 requires API 21 or later.
+          sed -i 's/-DANDROID_PLATFORM=android-16/-DANDROID_PLATFORM=android-23/g' build-tdlib.sh
+          ./build-openssl.sh "$ANDROID_HOME" "$NDK_VERSION" "$RUNNER_TEMP/openssl" openssl-3.5.4
+          ./build-tdlib.sh "$ANDROID_HOME" "$NDK_VERSION" "$RUNNER_TEMP/openssl" c++_static JSON
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            dest="$GITHUB_WORKSPACE/v2/android/app/src/main/jniLibs/$abi"
+            mkdir -p "$dest"
+            install -m 644 "tdlib/libs/$abi/libtdjson.so" "$dest/libtdjson.so"
+          done
+      - name: Analyze and build experimental APK
+        working-directory: v2
+        env:
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+          flutter build apk --debug --dart-define=TELEGRAM_API_ID="$TG_API_ID" --dart-define=TELEGRAM_API_HASH="$TG_API_HASH"
+          python - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('build/app/outputs/flutter-apk/app-debug.apk') as z:
+              for abi in ('arm64-v8a','armeabi-v7a','x86_64'):
+                  assert f'lib/{abi}/libtdjson.so' in z.namelist(), abi
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexchat-telegram-experimental
+          path: v2/build/app/outputs/flutter-apk/app-debug.apk
+          retention-days: 3
