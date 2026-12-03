@@ -2,13 +2,13 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:math';
 import 'package:cryptography/cryptography.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'secure_store.dart';
 
 /// Experimental single-device core. Peer keys MUST be verified out of band.
 /// Not a Double Ratchet implementation.
 class NexE2ee {
   final _random = Random.secure();
-  final _storage = const FlutterSecureStorage();
+  final _storage = const SecureStore();
   final _exchange = X25519();
   final _cipher = AesGcm.with256bits();
   final _kdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);

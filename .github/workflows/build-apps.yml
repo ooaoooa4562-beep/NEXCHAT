@@ -3,6 +3,7 @@ name: NEXCHAT installers
 on:
   push:
     branches: [main]
+    paths-ignore: ['v2/**', '.github/workflows/nexchat-e2ee.yml']
   workflow_dispatch:
 
 permissions:

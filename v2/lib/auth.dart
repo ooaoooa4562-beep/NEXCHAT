@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'local_lock.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
 
 class AuthGate extends StatefulWidget {

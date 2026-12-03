@@ -1,13 +1,13 @@
 import 'dart:convert';
-import 'package:flutter/material.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:material_ui/material_ui.dart';
+import 'secure_store.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 
 class ChatPrefs extends ChangeNotifier {
   ChatPrefs(this.uid);
   final String uid;
-  static const store=FlutterSecureStorage();
+  static const store=SecureStore();
   double size=16,radius=16;
   int color=0,wall=0;
   bool three=false,saver=false;

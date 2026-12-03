@@ -1,0 +1,216 @@
+"""Exercise the HTTP and WebSocket contracts using a disposable PostgreSQL schema."""
+import base64
+import json
+import os
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+from fastapi.testclient import TestClient
+from psycopg import sql
+
+SERVER = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SERVER))
+import main
+
+
+@pytest.fixture()
+def api(monkeypatch):
+    # Never fall back to the application's DATABASE_URL.
+    dsn = os.environ["NEXCHAT_TEST_DATABASE_URL"]
+    schema = "nex_test_" + uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        def connect():
+            return psycopg.connect(dsn, options=f"-csearch_path={schema}")
+        try:
+            with connect() as conn:
+                migrations = sorted((SERVER / "migrations").glob("*.sql"))
+                for migration in migrations:
+                    conn.execute(migration.read_text())
+                conn.execute(migrations[-1].read_text())
+            monkeypatch.setattr(main, "db", connect)
+            # Independent tests have independent limiter state.
+            main.limits.clear()
+            with TestClient(main.app) as client:
+                yield client
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def account(name):
+    with main.db() as conn:
+        uid = conn.execute("INSERT INTO users(email,username,password_hash,email_verified) "
+                           "VALUES (%s,%s,%s,true) RETURNING id",
+                           (name+"@example.org",name,main.DUMMY_HASH)).fetchone()[0]
+        token = main.session(conn, uid)["access_token"]
+    return str(uid), token
+
+
+def auth(token):
+    return {"Authorization": "Bearer " + token}
+
+
+def b64(raw):
+    return base64.b64encode(raw).decode()
+
+
+def signature(key, parts):
+    return b64(key.sign(main.canonical(parts).encode()))
+
+
+def device(api, token):
+    enc = b64(x25519.X25519PrivateKey.generate().public_key().public_bytes_raw())
+    key = ed25519.Ed25519PrivateKey.generate()
+    sig = b64(key.public_key().public_bytes_raw())
+    proof = signature(key, ["NEXCHAT/device/register/v2",main.digest(token),enc,sig])
+    response = api.put("/e2ee/device", headers=auth(token), json={
+        "encryption_key":enc,"signing_key":sig,"signature":proof,"label":"Test client"})
+    assert response.status_code == 200, response.text
+    return response.json(), key
+
+
+def test_registration_verification_login_and_sessions(api, monkeypatch):
+    mail = []
+    def accept_mail(req, timeout):
+        assert req.full_url == "https://api.resend.com/emails"
+        payload = json.loads(req.data)
+        assert payload["to"] == ["user@example.org"]
+        mail.append(payload["text"].split()[-1])
+        return nullcontext(type("Accepted", (), {"status":200})())
+    monkeypatch.setenv("RESEND_API_KEY", "local-test")
+    monkeypatch.setattr("urllib.request.urlopen", accept_mail)
+    password = "testing a local account"
+    credentials = {"email":"user@example.org","password":password}
+    assert api.get("/health").json()["database"] == "connected"
+    assert api.post("/auth/register",json={**credentials,"username":"local_user"}).status_code == 201
+    assert api.post("/auth/login",json=credentials).status_code == 403
+    assert api.post("/auth/resend",json=credentials).is_success
+    assert api.post("/auth/verify",json={"token":mail[0]}).status_code == 400
+    assert api.post("/auth/verify",json={"token":mail[1]}).is_success
+    a = auth(api.post("/auth/login",json=credentials).json()["access_token"])
+    b = auth(api.post("/auth/login",json=credentials).json()["access_token"])
+    sessions = api.get("/sessions",headers=a).json()
+    other = next(s["id"] for s in sessions if not s["current"])
+    assert api.delete(f"/sessions/{other}",headers=a).is_success
+    assert api.get("/auth/me",headers=b).status_code == 401
+    assert api.put("/auth/cloud-password",headers=a,json={
+        "password":password,"new_cloud":"a distinct second password"}).is_success
+    assert api.post("/auth/login",json=credentials).json()["cloud_password_required"]
+    c = auth(api.post("/auth/login",json={**credentials,"cloud_password":"a distinct second password"}).json()["access_token"])
+    assert api.delete("/sessions/others",headers=a).is_success
+    assert api.get("/auth/me",headers=c).status_code == 401
+    assert api.post("/auth/logout",headers=a).is_success
+    assert api.get("/auth/me",headers=a).status_code == 401
+
+
+def test_private_chat_lifecycle(api):
+    aid, at = account("alice")
+    bid, bt = account("bravo")
+    _, ct = account("charlie")
+    a, b = auth(at), auth(bt)
+    alice, key = device(api, at)
+    bob, _ = device(api, bt)
+    device(api, ct)
+    chat = api.post("/chats",headers=a,json={"username":"bravo"}).json()["id"]
+    path = f"/chats/{chat}/messages"
+    roster = api.get(f"/chats/{chat}/devices",headers=a).json()
+    assert {r["user_id"] for r in roster} == {aid,bid}
+    assert api.get(path,headers=auth(ct)).status_code == 404
+    # The Flutter tests exercise authenticated encryption; the API only sees bytes.
+    box = json.dumps({"v":1,"n":b64(os.urandom(12)),"t":b64(os.urandom(16)),"c":b64(os.urandom(20))})
+    payload = main.canonical({"id":str(uuid4()),"sender":alice["id"],"boxes":{r["id"]:box for r in roster}})
+    body = {"body":main.canonical({"v":2,"payload":payload,"sig":signature(key,["NEXCHAT/message/v2",chat,payload])})}
+    def action(who, verb):
+        return api.put(f"{path}/{mid}",headers=who,json={"action":verb})
+    assert api.post(path,headers=a,json={"body":"plaintext"}).status_code == 422
+    sent = api.post(path,headers=a,json=body)
+    assert sent.status_code == 201, sent.text
+    mid = sent.json()["id"]
+    assert api.get(path,headers=b,params={"before":mid}).json() == []
+    with api.websocket_connect(f"/ws/chats/{chat}") as socket:
+        socket.send_json({"token":bt})
+        assert socket.receive_json()[0]["body"] == body["body"]
+    content = os.urandom(40)
+    file_payload = json.loads(payload)
+    file_payload["id"] = str(uuid4())
+    file_payload = main.canonical(file_payload)
+    envelope = main.canonical({"v":2,"payload":file_payload,
+        "sig": signature(key,["NEXCHAT/message/v2",chat,file_payload])}).encode()
+    frame = len(envelope).to_bytes(4,"big")+envelope+content
+    upload = api.post(f"/chats/{chat}/attachments",headers={**a,"Content-Type":"application/octet-stream"},content=frame)
+    assert upload.status_code == 201, upload.text
+    file_id = upload.json()["id"]
+    download = f"{path}/{file_id}/attachment"
+    assert api.get(download,headers=b).content == content
+    assert api.get(download,headers=auth(ct)).status_code == 404
+    assert api.put(f"{path}/{file_id}",headers=b,json={"action":"hide"}).is_success
+    assert api.get(download,headers=b).status_code == 404
+    assert api.get(download,headers=a).content == content
+    assert api.put(f"{path}/{file_id}",headers=a,json={"action":"remove"}).is_success
+    assert api.get(download,headers=a).status_code == 404
+    assert action(b,"remove").status_code == 403
+    assert action(auth(ct),"pin").status_code == 404
+    assert action(b,"save").is_success
+    assert api.get(path,headers=b,params={"saved":True}).json()[0]["saved"]
+    assert api.get(path,headers=a,params={"saved":True}).json() == []
+    assert action(b,"pin").is_success
+    assert api.get(path,headers=a,params={"pinned":True}).json()[0]["pinned"]
+    assert action(b,"hide").is_success
+    assert api.get(path,headers=b).json() == []
+    assert len(api.get(path,headers=a).json()) == 1
+    assert action(a,"remove").is_success
+    assert api.get(path,headers=a).json() == []
+    assert api.post(path,headers=a,json=body).status_code == 409
+    assert api.put("/profile/me",headers=b,json={"username":"bravo","first_name":"B","last_name":"","bio":"profile"}).is_success
+    assert api.get("/chats",headers=a).json()[0]["bio"] == "profile"
+    privacy = api.get("/privacy",headers=b).json()
+    assert api.put("/privacy",headers=b,json={**privacy,"bio_visibility":"none","message_permission":"none"}).is_success
+    assert api.get("/chats",headers=a).json()[0]["bio"] is None
+    assert api.post(path,headers=a,json=body).status_code == 403
+    assert api.put("/privacy/blocked/alice",headers=b).is_success
+    assert api.get("/privacy/blocked",headers=b).json()[0]["id"] == aid
+    assert api.post("/chats",headers=a,json={"username":"bravo"}).status_code == 403
+    assert api.delete(f"/privacy/blocked/{aid}",headers=b).is_success
+    legacy = b64(x25519.X25519PrivateKey.generate().public_key().public_bytes_raw())
+    assert api.put("/keys/me",headers=a,json={"key":legacy}).is_success
+    assert api.get(f"/chats/{chat}/key",headers=b).json()["key"] == legacy
+
+
+def test_pair_and_revoke_device(api):
+    uid, first = account("primary")
+    _, peer = account("friend")
+    actor, key = device(api, first)
+    device(api, peer)
+    chat = api.post("/chats",headers=auth(first),json={"username":"friend"}).json()["id"]
+    path = f"/chats/{chat}/messages"
+    with main.db() as conn:
+        second = main.session(conn, uid)["access_token"]
+    pending, _ = device(api, second)
+    assert pending["state"] == "pending"
+    assert api.get(path,headers=auth(second)).status_code == 403
+    rows = api.get("/e2ee/devices",headers=auth(first)).json()
+    target = next(d for d in rows if d["id"] == pending["id"])
+    for verb in ("approve","revoke"):
+        parts = ["NEXCHAT/device/action/v2",main.digest(first),verb,actor["id"],
+                 target["id"],target["encryption_key"],target["signing_key"]]
+        response = api.post(f"/e2ee/devices/{target['id']}/{verb}",headers=auth(first),
+                            json={"signature":signature(key,parts)})
+        assert response.is_success
+        assert api.get(path,headers=auth(second)).status_code == (200 if verb=="approve" else 401)
+
+
+def test_session_maintenance_only_expires_elapsed_sessions(api):
+    uid, active = account("session_owner")
+    with main.db() as conn:
+        stale = main.session(conn, uid)["access_token"]
+        conn.execute("UPDATE sessions SET expires_at=now()-interval '1 hour' WHERE token_hash=%s",
+                     (main.digest(stale),))
+    main.purge_expired_sessions()
+    with main.db() as conn:
+        assert conn.execute("SELECT count(*) FROM sessions WHERE user_id=%s",(uid,)).fetchone() == (1,)
+    assert api.get("/auth/me",headers=auth(active)).is_success

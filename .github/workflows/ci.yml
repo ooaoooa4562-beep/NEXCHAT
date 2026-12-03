@@ -3,8 +3,10 @@ name: NEXCHAT checks
 on:
   push:
     branches: [main]
+    paths-ignore: ['v2/**', '.github/workflows/nexchat-e2ee.yml']
   pull_request:
     branches: [main]
+    paths-ignore: ['v2/**', '.github/workflows/nexchat-e2ee.yml']
 
 permissions:
   contents: read

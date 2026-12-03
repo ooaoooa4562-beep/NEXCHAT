@@ -5,10 +5,13 @@ import 'device_settings.dart';
 import 'telegram_account.dart';
 import 'account_settings.dart';
 import 'chat_preferences.dart';
-import 'privacy_settings.dart';
+import 'conversation_tools.dart';
+import 'attachments.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:image_picker/image_picker.dart';
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
 const base=String.fromEnvironment('API_URL',defaultValue:'https://nexchat-api-wxqg.onrender.com');
 class NetworkHome extends StatefulWidget {
@@ -62,6 +65,39 @@ class LiveChat extends StatefulWidget{
 }
 class _LiveChatState extends State<LiveChat>{
  final input=TextEditingController();
+ late final ChatDraft draft;
+ HttpClient? transfer;
+ double? progress;
+ bool draftReady=false;
+ Timer? draftTimer;
+ bool draftDirty=false;
+ Future<void> restoreDraft() async {
+   try {
+     final text=await draft.load();
+     if(!mounted)return;
+     input.text=text;
+     input.addListener(onDraftChanged);
+     setState(()=>draftReady=true);
+   } catch (_) {
+     if(mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось открыть черновик')));
+   }
+ }
+ void onDraftChanged(){
+   draftDirty=true;
+   draftTimer?.cancel();
+   draftTimer=Timer(const Duration(milliseconds:250),persistDraft);
+ }
+ void persistDraft(){
+   draftTimer?.cancel();
+   if(!draftDirty)return;
+   draftDirty=false;
+   draft.save(input.text).catchError((Object e){
+     if(mounted && !disposed){
+       draftDirty=true;
+       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось сохранить черновик')));
+     }
+   });
+ }
  List<Map<String,dynamic>> messages=[];
  WebSocket? socket;
  Timer? retry;
@@ -72,7 +108,7 @@ class _LiveChatState extends State<LiveChat>{
  String get chatId=>widget.chat['id'].toString();
  String get path=>'/chats/$chatId';
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
- @override void initState(){super.initState();prepare();}
+ @override void initState(){super.initState();draft=ChatDraft(widget.uid,chatId);restoreDraft();prepare();}
  Future<void> prepare() async {
  if(preparing||disposed)return;
  setState((){preparing=true;keyError=null;verifiedRoster=null;candidateRoster=null;safetyCode=null;connected=false;messages=[];});
@@ -124,11 +160,18 @@ class _LiveChatState extends State<LiveChat>{
  if(roster==null||disposed||attempt!=generation)return;
  try{
  final rows=jsonDecode(event as String) as List;
+ final clear=await decodePage(rows,roster);
+ if(mounted&&!disposed&&attempt==generation&&version==historyVersion)setState((){messages=clear;connected=true;});
+ }catch(_){if(mounted&&!disposed&&attempt==generation)setState(()=>connected=false);}
+ }
+ Future<List<Map<String,dynamic>>> decodePage(List rows,List<Map<String,dynamic>> roster) async {
  final clear=<Map<String,dynamic>>[];
  final nonces=<String>{};
  for(final item in rows){
   final m=Map<String,dynamic>.from(item as Map);
   final sender=m['sender_id'].toString();
+  bool verified=false;
+  PrivateAttachment? file;
   String label='Сообщение не прошло проверку шифрования';
   try{
     if(m['body']==null){label='Старое сообщение без подтверждённого E2EE';}
@@ -138,14 +181,113 @@ class _LiveChatState extends State<LiveChat>{
       if(outer['v']!=2){label='Сообщение предыдущей версии E2EE';}
       else{
         final id=(jsonDecode(outer['payload'] as String) as Map)['id'] as String;
-        if(nonces.add(id))label=await widget.multi.decrypt(envelope,chatId,sender,roster);
+        if(!nonces.contains(id)){
+          final clear=await widget.multi.decrypt(envelope,chatId,sender,roster);
+          if(m['has_attachment']==true){
+            file=PrivateAttachment.parse(clear);
+            label=file.name;
+          }else{
+            label=clear;
+          }
+          nonces.add(id);
+          verified=true;
+        }
       }
     }
   }catch(_){}
-  clear.add({...m,'body':label});
+  clear.add({...m,'body':label,'verified':verified,'file':file});
  }
- if(mounted&&!disposed&&attempt==generation&&version==historyVersion)setState((){messages=clear;connected=true;});
- }catch(_){if(mounted&&!disposed&&attempt==generation)setState(()=>connected=false);}
+ return clear;
+ }
+ Future<void> openHistory(HistoryView view) async {
+   final roster=verifiedRoster;
+   if(roster==null)return;
+   await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationHistory(
+     view:view,
+     page:(before) async {
+       final uri=Uri.parse('$base$path/messages').replace(queryParameters:{
+         if(before!=null)'before':before,
+         if(view==HistoryView.saved)'saved':'true',
+         if(view==HistoryView.pinned)'pinned':'true',
+       });
+       final r=await http.get(uri,headers:headers).timeout(const Duration(seconds:30));
+       if(r.statusCode!=200 || disposed || verifiedRoster!=roster)throw StateError('История недоступна');
+       return decodePage(jsonDecode(r.body) as List,roster);
+     },
+   )));
+ }
+ Future<void> attach(bool photo) async {
+   if(sending || verifiedRoster==null)return;
+   setState(()=>sending=true);
+   final client=HttpClient()..connectionTimeout=const Duration(seconds:20);
+   transfer=client;
+   try {
+     XFile? chosen;
+     if(photo){
+       chosen=await ImagePicker().pickImage(source:ImageSource.gallery,maxWidth:1920,maxHeight:1920,imageQuality:80);
+     }else{
+       final pick=await FilePicker.platform.pickFiles(withData:false);
+       if(pick!=null)chosen=pick.xFiles.single;
+     }
+     if(chosen==null || !mounted)return;
+     if(await chosen.length()>maxAttachmentBytes)throw const FormatException('Лимит файла — 8 МиБ');
+     final bytes=await boundedRead(chosen.openRead(),maxAttachmentBytes);
+     final sealed=await PrivateAttachment.seal(chosen.name,bytes,chatId);
+     final fresh=await widget.multi.roster(chatId);
+     if(!await widget.multi.trusted(chatId,fresh)){await prepare();return;}
+     final envelope=await widget.multi.encrypt(await sealed.file.descriptor(),chatId,fresh);
+     if(!mounted||disposed)return;
+     setState(()=>progress=0);
+     await uploadEncryptedFile(client,Uri.parse('$base$path/attachments'),widget.token,envelope,sealed.ciphertext,
+       (value){if(mounted)setState(()=>progress=value);}).timeout(const Duration(seconds:90));
+   }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Вложение не отправлено. $e')));}
+   finally{client.close(force:true);transfer=null;if(mounted)setState((){sending=false;progress=null;});}
+ }
+ Future<void> download(Map<String,dynamic> message) async {
+   final file=message['file'] as PrivateAttachment?;
+   if(file==null || sending)return;
+   setState(()=>sending=true);
+   final client=HttpClient()..connectionTimeout=const Duration(seconds:20);
+   transfer=client;
+   try{
+     final uri=Uri.parse('$base$path/messages/${message['id']}/attachment');
+     if(uri.scheme!='https')throw StateError('Требуется HTTPS');
+     final request=await client.getUrl(uri);
+     request.followRedirects=false;
+     request.headers.set(HttpHeaders.authorizationHeader,'Bearer ${widget.token}');
+     final response=await request.close().timeout(const Duration(seconds:30));
+     if(response.statusCode!=200)throw StateError('Файл недоступен');
+     final bytes=await boundedRead(response,file.size+28).timeout(const Duration(seconds:90));
+     final clear=await file.open(bytes,chatId);
+     if(!mounted)return;
+     await FilePicker.platform.saveFile(dialogTitle:'Сохранить расшифрованный файл',fileName:file.name,bytes:clear);
+   }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось проверить или сохранить файл')));}
+   finally{client.close(force:true);transfer=null;if(mounted)setState(()=>sending=false);}
+ }
+ Future<void> messageMenu(Map<String,dynamic> message) async {
+   final own=message['sender_id']==widget.uid;
+   final saved=message['saved']==true,pinned=message['pinned']==true;
+   final action=await showModalBottomSheet<String>(context:context,builder:(c)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
+     ListTile(leading:const Icon(Icons.bookmark_outline),title:Text(saved?'Убрать из избранного':'Добавить в избранное'),onTap:()=>Navigator.pop(c,saved?'unsave':'save')),
+     ListTile(leading:const Icon(Icons.push_pin_outlined),title:Text(pinned?'Открепить':'Закрепить в чате'),onTap:()=>Navigator.pop(c,pinned?'unpin':'pin')),
+     ListTile(leading:const Icon(Icons.visibility_off_outlined),title:const Text('Удалить у себя'),onTap:()=>Navigator.pop(c,'hide')),
+     if(own)ListTile(leading:const Icon(Icons.delete_outline),title:const Text('Удалить у всех'),onTap:()=>Navigator.pop(c,'remove')),
+   ])));
+   if(action==null||!mounted)return;
+   if(action=='hide'||action=='remove'){
+     final confirmed=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
+       title:Text(action=='hide'?'Удалить у себя?':'Удалить у всех?'),
+       content:Text(action=='hide'?'Сообщение исчезнет на ваших устройствах.':'Сообщение будет удалено из истории участников.'),
+       actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Удалить'))],
+     ));
+     if(confirmed!=true||!mounted)return;
+   }
+   try{
+     final uri=Uri.parse('$base$path/messages/${message['id']}');
+     final r=await http.put(uri,headers:headers,body:jsonEncode({'action':action})).timeout(const Duration(seconds:30));
+     if(r.statusCode!=200)throw StateError('Действие недоступно');
+     if(mounted && (action=='hide'||action=='remove'))setState(()=>messages.removeWhere((m)=>m['id']==message['id']));
+   }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось изменить сообщение')));}
  }
  void reconnect(int attempt){
  if(!mounted||disposed||attempt!=generation||verifiedRoster==null)return;
@@ -164,13 +306,16 @@ class _LiveChatState extends State<LiveChat>{
   final r=await http.post(Uri.parse('$base$path/messages'),headers:headers,body:jsonEncode({'body':envelope})).timeout(const Duration(seconds:30));
   if(r.statusCode==409){await prepare();return;}
   if(r.statusCode!=201)throw Exception();
-  if(mounted&&!disposed&&input.text.trim()==body)input.clear();
+  if(mounted&&!disposed&&input.text.trim()==body){input.clear();persistDraft();}
  }catch(_){if(mounted&&!disposed)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Зашифрованное сообщение не отправлено')));}
  finally{if(mounted&&!disposed)setState(()=>sending=false);}
  }
- @override void dispose(){disposed=true;generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ @override void dispose(){disposed=true;transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
  @override Widget build(BuildContext context){
- final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString()),Text(verifiedRoster==null?'Ключи не подтверждены':connected?'E2EE · ключ подтверждён':'E2EE · подключение…',style:const TextStyle(fontSize:12))]),actions:[if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock))]);
+ final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString()),Text(verifiedRoster==null?'Ключи не подтверждены':connected?'E2EE · ключ подтверждён':'E2EE · подключение…',style:const TextStyle(fontSize:12))]),actions:[if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
+ PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
+ PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
+ PopupMenuItem(value:HistoryView.pinned,child:Text('Закреплённые сообщения'))]),if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock))]);
  final Widget body;
  if(verifiedRoster==null){
  body=Center(child:Padding(padding:const EdgeInsets.all(24),child:Column(mainAxisSize:MainAxisSize.min,children:[
@@ -183,9 +328,11 @@ class _LiveChatState extends State<LiveChat>{
  }else{
  body=Container(decoration:widget.prefs.background(),child:Column(children:[
  Expanded(child:ListView(reverse:true,padding:const EdgeInsets.all(16),children:[
- for(final m in messages.reversed)Align(alignment:m['sender_id']==widget.uid?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:const EdgeInsets.all(4),padding:const EdgeInsets.all(12),decoration:BoxDecoration(color:m['sender_id']==widget.uid?widget.prefs.accent:const Color(0xff263747),borderRadius:BorderRadius.circular(widget.prefs.radius)),child:Text(m['body'].toString(),style:TextStyle(color:Colors.white,fontSize:widget.prefs.size))))
+ for(final m in messages.reversed)GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:()=>messageMenu(m),onSecondaryTap:()=>messageMenu(m),child:Align(alignment:m['sender_id']==widget.uid?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:const EdgeInsets.all(4),padding:const EdgeInsets.all(12),decoration:BoxDecoration(color:m['sender_id']==widget.uid?widget.prefs.accent:const Color(0xff263747),borderRadius:BorderRadius.circular(widget.prefs.radius)),child:Text(m['file']==null?m['body'].toString():'📎 ${m["body"]} · Скачать',style:TextStyle(color:Colors.white,fontSize:widget.prefs.size)))))
  ])),
- SafeArea(top:false,child:Material(child:Row(children:[Expanded(child:TextField(controller:input,maxLength:2800,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
+ if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
+ SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<bool>(enabled:!sending,onSelected:attach,tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>const [
+ PopupMenuItem(value:true,child:Text('Фото из галереи')),PopupMenuItem(value:false,child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:2800,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
  ]));
  }
  return widget.embedded?Column(children:[bar,Expanded(child:body)]):Scaffold(appBar:bar,body:body);

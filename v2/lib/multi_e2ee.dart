@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'package:cryptography/cryptography.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'secure_store.dart';
 import 'package:http/http.dart' as http;
 import 'e2ee.dart';
 
@@ -9,7 +9,7 @@ class MultiE2ee {
  final NexE2ee core;
  final String base,token;
  MultiE2ee(this.core,this.base,this.token);
- static const storage=FlutterSecureStorage();
+ static const storage=SecureStore();
  final _random=Random.secure();
  final _ed=Ed25519();
  Future<SimpleKeyPair>? _signing;

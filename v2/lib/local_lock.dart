@@ -1,11 +1,11 @@
 import 'dart:convert';
 import 'dart:math';
 import 'package:cryptography/cryptography.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:material_ui/material_ui.dart';
+import 'secure_store.dart';
 
 class LocalPin {
-  static const storage=FlutterSecureStorage();
+  static const storage=SecureStore();
   final String uid;
   LocalPin(this.uid);
   String get key=>'nexchat.pin.v1.$uid';

@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'multi_e2ee.dart';
 
 class DeviceSettings extends StatefulWidget {

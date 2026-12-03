@@ -1,4 +1,6 @@
-import os, hashlib, secrets
+from typing import Literal
+import os, hashlib, secrets, re, asyncio, logging
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import psycopg
 from psycopg.errors import UniqueViolation
@@ -9,12 +11,41 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from collections import OrderedDict
 from time import monotonic
 from threading import Lock
 
-app = FastAPI(title="NEXCHAT API", docs_url=None, redoc_url=None, openapi_url=None)
+def purge_expired_sessions():
+    with db() as conn:
+        conn.execute("""
+            DELETE FROM sessions WHERE token_hash IN (
+                SELECT token_hash FROM sessions WHERE expires_at <= now()
+                ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED)
+        """)
+
+
+async def session_maintenance():
+    while True:
+        try:
+            await asyncio.to_thread(purge_expired_sessions)
+        except psycopg.Error:
+            logging.getLogger("nexchat").warning("Expired session cleanup deferred")
+        await asyncio.sleep(300)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(session_maintenance())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(lifespan=lifespan, title="NEXCHAT API", docs_url=None, redoc_url=None, openapi_url=None)
 limits = OrderedDict()
 limit_lock = Lock()
 def allowed(key, maximum, window):
@@ -38,7 +69,8 @@ async def protect(request: Request, call_next):
     auth = request.url.path in ("/auth/login", "/auth/register", "/auth/verify", "/auth/resend")
     if not allowed(("http", ip, auth), 10 if auth else 180, 60):
         return JSONResponse({"detail":"Too many requests"}, status_code=429, headers={"Retry-After":"60"})
-    if request.method in ("POST","PUT","PATCH"):
+    upload = request.method == "POST" and re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments", request.url.path)
+    if request.method in ("POST","PUT","PATCH") and not upload:
         size = 0
         chunks = []
         async for chunk in request.stream():
@@ -77,7 +109,9 @@ def session(conn, uid, device_name="NEXCHAT"):
 def health():
     with db() as conn:
         conn.execute("SELECT 1").fetchone()
-    return {"status":"ok","database":"connected"}
+    return {"status":"ok","database":"connected",
+            "revision":os.environ.get("RENDER_GIT_COMMIT"),
+            "resend_configured":bool(os.environ.get("RESEND_API_KEY"))}
 @app.post("/auth/register",status_code=201)
 def register(data:Register):
     try:
@@ -119,7 +153,6 @@ def logout(credentials=Depends(bearer)):
 
 from fastapi import WebSocket, WebSocketDisconnect
 from uuid import UUID
-import asyncio
 from psycopg.rows import dict_row
 
 def identify(conn, token):
@@ -154,33 +187,167 @@ def chats(credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         with conn.cursor(row_factory=dict_row) as cur:
-            return cur.execute("SELECT c.id,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') THEN u.bio END AS bio,u.id AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
-def history(token,chat):
+            return cur.execute("SELECT c.id,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.bio END AS bio,u.id AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
+def history(token, chat, before=None, saved=False, pinned=False):
     with db() as conn:
-        uid=identify(conn,token)
-        member(conn,uid,chat)
+        uid = identify(conn, token)
+        member(conn, uid, chat)
+        bound_device(conn, token, uid)
         with conn.cursor(row_factory=dict_row) as cur:
-            rows=cur.execute("SELECT id,sender_id,CASE WHEN e2ee_nonce IS NOT NULL OR e2ee_message_id IS NOT NULL THEN body ELSE NULL END AS body,created_at FROM messages WHERE chat_id=%s ORDER BY created_at DESC,id DESC LIMIT 100",(chat,)).fetchall()
-            return [{"id":str(r["id"]),"sender_id":str(r["sender_id"]),"body":r["body"],"created_at":r["created_at"].isoformat()} for r in reversed(rows)]
+            rows = cur.execute("""
+                SELECT m.id, m.sender_id, m.created_at, m.pinned,
+                       EXISTS(SELECT 1 FROM message_attachments a WHERE a.message_id=m.id) AS has_attachment,
+                       coalesce(p.saved, false) AS saved,
+                       CASE WHEN m.e2ee_nonce IS NOT NULL OR m.e2ee_message_id IS NOT NULL
+                            THEN m.body END AS body
+                FROM messages m
+                LEFT JOIN message_preferences p ON p.message_id=m.id AND p.user_id=%s
+                WHERE m.chat_id=%s AND m.removed_at IS NULL AND NOT coalesce(p.hidden,false)
+                  AND (NOT %s OR p.saved) AND (NOT %s OR m.pinned)
+                  AND (%s::uuid IS NULL OR (m.created_at,m.id) < (
+                      SELECT created_at,id FROM messages WHERE id=%s AND chat_id=%s))
+                ORDER BY m.created_at DESC,m.id DESC LIMIT 100
+            """, (uid, chat, saved, pinned, before, before, chat)).fetchall()
+            return [{**r, "id": str(r["id"]), "sender_id": str(r["sender_id"]),
+                     "created_at": r["created_at"].isoformat()} for r in reversed(rows)]
+
+
 @app.get("/chats/{chat}/messages")
-def messages(chat:UUID,credentials=Depends(bearer)):
-    return history(credentials.credentials,chat)
+def messages(chat: UUID, credentials=Depends(bearer), before: UUID | None = None,
+             saved: bool = False, pinned: bool = False):
+    return history(credentials.credentials, chat, before, saved, pinned)
+
+
+class MessageAction(BaseModel):
+    action: Literal["hide", "remove", "save", "unsave", "pin", "unpin"]
+
+
+@app.put("/chats/{chat}/messages/{message_id}")
+def message_action(chat: UUID, message_id: UUID, data: MessageAction, credentials=Depends(bearer)):
+    token = credentials.credentials
+    with db() as conn:
+        uid = identify(conn, token)
+        member(conn, uid, chat)
+        lock_devices(conn, uid)
+        bound_device(conn, token, uid)
+        row = conn.execute("SELECT sender_id FROM messages WHERE chat_id=%s AND id=%s "
+                           "AND removed_at IS NULL FOR UPDATE", (chat, message_id)).fetchone()
+        if not row:
+            raise HTTPException(404, "Message unavailable")
+        if data.action == "remove":
+            if row[0] != uid:
+                raise HTTPException(403, "Only the sender can remove this message")
+            conn.execute("DELETE FROM message_attachments WHERE message_id=%s", (message_id,))
+            # Discard the envelope but retain its unique replay identifier.
+            conn.execute("UPDATE messages SET removed_at=now(),body='0',pinned=false WHERE id=%s", (message_id,))
+        elif data.action in ("pin", "unpin"):
+            other = conn.execute("SELECT user_id FROM chat_members WHERE chat_id=%s AND user_id<>%s",
+                                 (chat, uid)).fetchone()
+            if other and blocked(conn, uid, other[0]):
+                raise HTTPException(403, "Chat unavailable")
+            conn.execute("UPDATE messages SET pinned=%s WHERE id=%s", (data.action == "pin", message_id))
+        elif data.action == "hide":
+            conn.execute("""
+                INSERT INTO message_preferences(message_id,user_id,hidden) VALUES (%s,%s,true)
+                ON CONFLICT(message_id,user_id) DO UPDATE SET hidden=true,saved=false
+            """, (message_id, uid))
+        else:
+            conn.execute("""
+                INSERT INTO message_preferences(message_id,user_id,saved) VALUES (%s,%s,%s)
+                ON CONFLICT(message_id,user_id) DO UPDATE SET saved=excluded.saved
+            """, (message_id, uid, data.action == "save"))
+    return {"ok": True}
+
+
 @app.post("/chats/{chat}/messages",status_code=201)
 def send(chat:UUID,data:Message,credentials=Depends(bearer)):
+    return store_message(chat, data.body, credentials.credentials)
+
+
+def store_message(chat, envelope, token, attachment=None):
     with db() as conn:
-        uid=identify(conn,credentials.credentials)
+        uid=identify(conn,token)
         member(conn,uid,chat)
         others=conn.execute("SELECT u.id,u.message_permission FROM users u JOIN chat_members m ON m.user_id=u.id WHERE m.chat_id=%s AND u.id<>%s",(chat,uid)).fetchall()
         if any(blocked(conn,uid,o[0]) or o[1]=="none" for o in others): raise HTTPException(403,"Messaging unavailable")
         if len(others)!=1: raise HTTPException(409,"Direct chats only")
         for owner in sorted([str(uid),str(others[0][0])]):
             lock_devices(conn,owner)
-        device=bound_device(conn,credentials.credentials,uid)
+        device=bound_device(conn,token,uid)
         roster=active_roster(conn,chat)
-        mid=validate_multi(data.body,chat,device,roster)
-        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id) VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,data.body,device["id"],mid)).fetchone()
+        mid=validate_multi(envelope,chat,device,roster)
+        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id) VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,envelope,device["id"],mid)).fetchone()
         if not row: raise HTTPException(409,"Duplicate encrypted message")
+        if attachment is not None:
+            used = conn.execute("""
+                SELECT coalesce(sum(octet_length(a.ciphertext)),0) FROM message_attachments a
+                JOIN messages m ON m.id=a.message_id WHERE m.sender_id=%s
+            """, (uid,)).fetchone()[0]
+            if used + len(attachment) > 64 * 1024 * 1024:
+                raise HTTPException(413, "Attachment storage quota reached")
+            conn.execute("INSERT INTO message_attachments(message_id,ciphertext) VALUES (%s,%s)",
+                         (row[0], attachment))
         return {"id":str(row[0])}
+MAX_ENVELOPE_BYTES = 48000
+MAX_FILE_BYTES = 8 * 1024 * 1024
+FILE_OVERHEAD = 12 + 16  # AES-GCM nonce and tag
+upload_slots = asyncio.Semaphore(2)
+
+
+def authorize_upload(token, chat):
+    with db() as conn:
+        uid = identify(conn, token)
+        member(conn, uid, chat)
+        bound_device(conn, token, uid)
+        if not allowed(("attachment", str(uid)), 12, 60):
+            raise HTTPException(429, "Too many uploads")
+
+
+@app.post("/chats/{chat}/attachments", status_code=201)
+async def upload_attachment(chat: UUID, request: Request, credentials=Depends(bearer)):
+    if request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(415, "Binary attachment required")
+    if upload_slots.locked():
+        raise HTTPException(429, "Uploads busy")
+    async with upload_slots:
+        token = credentials.credentials
+        await asyncio.to_thread(authorize_upload, token, chat)
+        packet = bytearray()
+        try:
+            async with asyncio.timeout(90):
+                async for chunk in request.stream():
+                    if len(packet) + len(chunk) > 4 + MAX_ENVELOPE_BYTES + MAX_FILE_BYTES + FILE_OVERHEAD:
+                        raise HTTPException(413, "Attachment too large")
+                    packet.extend(chunk)
+        except TimeoutError:
+            raise HTTPException(408, "Upload timed out")
+        end = 4 + int.from_bytes(packet[:4], "big")
+        if not 4 < end <= 4 + MAX_ENVELOPE_BYTES or not FILE_OVERHEAD < len(packet)-end <= MAX_FILE_BYTES+FILE_OVERHEAD:
+            raise HTTPException(422, "Invalid attachment frame")
+        try:
+            envelope = packet[4:end].decode("utf-8")
+        except UnicodeError:
+            raise HTTPException(422, "Invalid envelope")
+        return await asyncio.to_thread(store_message, chat, envelope, token, bytes(packet[end:]))
+
+
+@app.get("/chats/{chat}/messages/{message_id}/attachment")
+def download_attachment(chat: UUID, message_id: UUID, credentials=Depends(bearer)):
+    token = credentials.credentials
+    with db() as conn:
+        uid = identify(conn, token)
+        member(conn, uid, chat)
+        bound_device(conn, token, uid)
+        row = conn.execute("""
+            SELECT a.ciphertext FROM message_attachments a JOIN messages m ON m.id=a.message_id
+            LEFT JOIN message_preferences p ON p.message_id=m.id AND p.user_id=%s
+            WHERE m.chat_id=%s AND m.id=%s AND m.removed_at IS NULL AND NOT coalesce(p.hidden,false)
+        """, (uid, chat, message_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Attachment unavailable")
+        return Response(row[0], media_type="application/octet-stream")
+
+
 @app.websocket("/ws/chats/{chat}")
 async def realtime(ws:WebSocket,chat:UUID):
     ip = ws.client.host if ws.client else 'unknown'
@@ -336,7 +503,6 @@ def update_cloud(data:CloudPasswordUpdate,credentials=Depends(bearer)):
         conn.execute("DELETE FROM sessions WHERE user_id=%s AND token_hash<>%s",(uid,digest(credentials.credentials)))
     return {"ok":True,"enabled":bool(data.new_cloud)}
 
-from typing import Literal
 Visibility = Literal["all","chats","none"]
 class PrivacyUpdate(BaseModel):
     avatar_visibility: Visibility
@@ -467,7 +633,13 @@ def register_device(data:DeviceRegister,credentials=Depends(bearer)):
             try:
                 did=conn.execute("INSERT INTO e2ee_devices(user_id,encryption_key,signing_key,label,state) VALUES (%s,%s,%s,%s,%s) RETURNING id",(uid,data.encryption_key,data.signing_key,data.label,state)).fetchone()[0]
             except UniqueViolation: raise HTTPException(409,"Device key already registered")
-        conn.execute("UPDATE sessions SET e2ee_device_id=%s WHERE token_hash=%s AND user_id=%s",(did,digest(token),uid))
+        binding = conn.execute("""
+            UPDATE sessions SET e2ee_device_id=%s WHERE token_hash=%s AND user_id=%s
+            AND expires_at>now() AND (e2ee_device_id IS NULL OR e2ee_device_id=%s)
+            RETURNING e2ee_device_id
+        """, (did, digest(token), uid, did)).fetchone()
+        if not binding:
+            raise HTTPException(409, "Session unavailable for device registration")
         return {"id":str(did),"state":state}
 
 @app.get("/e2ee/devices")
@@ -510,9 +682,9 @@ def chat_devices(chat:UUID,credentials=Depends(bearer)):
 def validate_multi(body,chat,device,roster):
     try:
         outer=json.loads(body)
-        if type(outer) is not dict or set(outer)!={"v","payload","sig"} or outer["v"]!=2 or not isinstance(outer["payload"],str): raise ValueError()
+        if type(outer) is not dict or set(outer)!={"v","payload","sig"} or type(outer["v"]) is not int or outer["v"]!=2 or not isinstance(outer["payload"],str): raise ValueError()
         p=json.loads(outer["payload"])
-        if set(p)!={"id","sender","boxes"} or p["sender"]!=str(device["id"]): raise ValueError()
+        if type(p) is not dict or set(p)!={"id","sender","boxes"} or p["sender"]!=str(device["id"]): raise ValueError()
         mid=UUID(p["id"])
         if str(mid)!=p["id"]: raise ValueError()
         expected={str(r["id"]) for r in roster}
