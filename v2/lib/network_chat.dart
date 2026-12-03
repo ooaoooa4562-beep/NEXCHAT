@@ -16,6 +16,7 @@ import 'play_billing.dart';
 import 'stories.dart';
 import 'nex_extras.dart';
 import 'nex_ai.dart';
+import 'chat_appearance.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
@@ -179,7 +180,8 @@ class _LiveChatState extends State<LiveChat>{
  String get chatId=>widget.chat['id'].toString();
  String get path=>'/chats/$chatId';
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
- @override void initState(){super.initState();draft=ChatDraft(widget.uid,chatId);restoreDraft();prepare();}
+ void appearanceChanged(){if(mounted&&!disposed)setState((){});}
+ @override void initState(){super.initState();widget.prefs.addListener(appearanceChanged);draft=ChatDraft(widget.uid,chatId);restoreDraft();prepare();}
  Future<void> prepare() async {
  if(preparing||disposed)return;
  setState((){preparing=true;keyError=null;verifiedRoster=null;candidateRoster=null;safetyCode=null;connected=false;messages=[];});
@@ -419,9 +421,22 @@ class _LiveChatState extends State<LiveChat>{
  }catch(_){if(mounted&&!disposed)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Зашифрованное сообщение не отправлено')));}
  finally{if(mounted&&!disposed)setState(()=>sending=false);}
  }
- @override void dispose(){disposed=true;transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ @override void dispose(){disposed=true;widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ Widget messageBubble(Map m,ChatLook look){
+  final own=m['sender_id']==widget.uid,prefs=widget.prefs;
+  final textColor=look.textColor(own,prefs.accent,prefs.bubbleGradient);
+  final time=DateTime.tryParse(m['created_at']?.toString()??'')?.toLocal();
+  final label=m['file']==null?m['body'].toString():isRecordedVoice((m['file'] as PrivateAttachment).name)?'🎙 Голосовое сообщение · Воспроизвести':isRecordedVideo((m['file'] as PrivateAttachment).name)?'🎥 Видеосообщение · Открыть':'📎 ${m["body"]} · Скачать';
+  return GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:()=>messageMenu(m),onSecondaryTap:()=>messageMenu(m),child:Align(alignment:own?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:EdgeInsets.all(look.spacing),padding:EdgeInsets.all(prefs.compact?8:12),decoration:BoxDecoration(color:look.bubble(own,prefs.accent),gradient:own?look.gradient(prefs.accent,prefs.bubbleGradient):null,borderRadius:BorderRadius.circular(look.radius??prefs.radius)),child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.end,children:[
+    NexLinkText(label,account:widget.uid,style:TextStyle(color:textColor,fontSize:look.fontSize??prefs.size,fontFamily:look.family,fontWeight:prefs.bold?FontWeight.bold:FontWeight.normal)),
+    if(look.timestamps&&time!=null)Padding(padding:const EdgeInsets.only(top:3),child:Text(MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time)),style:TextStyle(color:textColor,fontSize:11))),
+  ]))));
+ }
  @override Widget build(BuildContext context){
- final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:InkWell(onTap:openContact,child:Row(children:[CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),const SizedBox(width:10),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),Text(verifiedRoster==null?'Ключи не подтверждены':connected?'E2EE · ключ подтверждён':'E2EE · подключение…',style:const TextStyle(fontSize:12))]))])),actions:[IconButton(tooltip:'NEX Games · локальная игра',onPressed:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())),icon:const Icon(Icons.sports_esports)),if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
+ final look=widget.prefs.lookFor(chatId);
+ final composerColor=look.composer==null?Theme.of(context).colorScheme.surfaceContainerHighest:Color(look.composer!);
+ final composerText=ThemeData.estimateBrightnessForColor(composerColor)==Brightness.dark?Colors.white:Colors.black;
+ final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:InkWell(onTap:openContact,child:Row(children:[CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),const SizedBox(width:10),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),Text(verifiedRoster==null?'Ключи не подтверждены':connected?'E2EE · ключ подтверждён':'E2EE · подключение…',style:const TextStyle(fontSize:12))]))])),actions:[IconButton(tooltip:'Оформление этого чата',onPressed:()=>widget.prefs.openAppearance(context,chatId),icon:const Icon(Icons.palette_outlined)),IconButton(tooltip:'NEX Games · локальная игра',onPressed:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())),icon:const Icon(Icons.sports_esports)),if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
  PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
  PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
  PopupMenuItem(value:HistoryView.pinned,child:Text('Закреплённые сообщения'))]),if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock))]);
@@ -435,13 +450,13 @@ class _LiveChatState extends State<LiveChat>{
  TextButton(onPressed:preparing?null:prepare,child:const Text('Обновить ключи'))
  ])));
  }else{
- body=Container(decoration:widget.prefs.background(),child:Column(children:[
+ body=Container(decoration:widget.prefs.background(chatId),child:Column(children:[
  Expanded(child:ListView(reverse:true,padding:const EdgeInsets.all(16),children:[
- for(final m in messages.reversed)GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:()=>messageMenu(m),onSecondaryTap:()=>messageMenu(m),child:Align(alignment:m['sender_id']==widget.uid?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:const EdgeInsets.all(4),padding:EdgeInsets.all(widget.prefs.compact?8:12),decoration:BoxDecoration(color:m['sender_id']==widget.uid?widget.prefs.accent:const Color(0xff263747),gradient:m['sender_id']==widget.uid?widget.prefs.bubbleGradient:null,borderRadius:BorderRadius.circular(widget.prefs.radius)),child:NexLinkText(m['file']==null?m['body'].toString():isRecordedVoice((m['file'] as PrivateAttachment).name)?'🎙 Голосовое сообщение · Воспроизвести':isRecordedVideo((m['file'] as PrivateAttachment).name)?'🎥 Видеосообщение · Открыть':'📎 ${m["body"]} · Скачать',account:widget.uid,style:TextStyle(color:Colors.white,fontSize:widget.prefs.size,fontWeight:widget.prefs.bold?FontWeight.bold:FontWeight.normal)))))
+ for(final m in messages.reversed)messageBubble(m,look)
  ])),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:Theme.of(context).colorScheme.surfaceContainerHighest,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,decoration:const InputDecoration(hintText:'Сообщение',counterText:'',border:InputBorder.none,contentPadding:EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send()))]))),IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:sending||!draftReady?null:send,icon:const Icon(Icons.send)))])))
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send()))]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:sending||!draftReady?null:send,icon:const Icon(Icons.send)))])))
  ]));
  }
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
