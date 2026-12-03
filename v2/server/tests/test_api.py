@@ -408,3 +408,69 @@ def test_story_retention_questions_and_birthday(api):
     main.purge_expired_stories()
     assert api.get(path+"/question",headers=a).status_code==404
     assert api.get("/auth/login-events",headers=a).status_code==200
+
+
+def test_nex_ai_explicit_consent_and_provider_contract(api,monkeypatch):
+    import requests
+    _,token=account("ai_alice")
+    a=auth(token)
+    monkeypatch.delenv("NEX_AI_API_KEY",raising=False)
+    monkeypatch.delenv("NEX_AI_MODEL",raising=False)
+    data={"text":"Превет","mode":"grammar","consent":True}
+    assert api.get("/nex-ai/status",headers=a).json()["configured"] is False
+    assert api.post("/nex-ai/rewrite",headers=a,json=data).status_code==503
+    assert api.post("/nex-ai/rewrite",headers=a,json={**data,"consent":False}).status_code==422
+    monkeypatch.setenv("NEX_AI_API_KEY","mock-only")
+    monkeypatch.setenv("NEX_AI_MODEL","mock-model")
+    class Reply:
+        status_code=200
+        def json(self):
+            return {"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Привет"}]}]}
+    def fake(url,**kwargs):
+        assert url=="https://api.openai.com/v1/responses"
+        assert kwargs["json"]["input"]=="Превет"
+        assert kwargs["json"]["store"] is False
+        assert kwargs["allow_redirects"] is False
+        return Reply()
+    monkeypatch.setattr(requests,"post",fake)
+    assert api.post("/nex-ai/rewrite",headers=a,json=data).json()["text"]=="Привет"
+
+def test_personal_channel_and_live_access(api):
+    from PIL import Image
+    from io import BytesIO
+    aid,at=account("live_alice")
+    bid,bt=account("live_bob")
+    _,ct=account("live_charlie")
+    a,b,c=auth(at),auth(bt),auth(ct)
+    assert api.post("/chats",headers=a,json={"username":"live_bob"}).status_code==200
+    assert api.put("/stories/close-friends",headers=a,json={"ids":[bid]}).status_code==200
+    channel=f"/profile/channel/{aid}"
+    assert api.put("/profile/channel",headers=a,json={"title":"News","audience":"close"}).status_code==200
+    post=api.post("/profile/channel/posts",headers=a,json={"body":"First post"})
+    assert post.status_code==201,post.text
+    pid=post.json()["id"]
+    assert api.get(channel,headers=b).json()["posts"][0]["body"]=="First post"
+    assert api.get(channel,headers=c).json()["channel"] is None
+    assert api.delete(f"/profile/channel/posts/{pid}",headers=b).status_code==404
+    r=api.post("/live",headers=a,json={"title":"Camera","audience":"close"})
+    assert r.status_code==201,r.text
+    room=r.json()["id"]
+    path=f"/live/{room}"
+    try:
+        assert api.get("/live",headers=b).json()[0]["id"]==room
+        assert api.get("/live",headers=c).json()==[]
+        assert api.get(path+"/frame",headers=b).status_code==204
+        jpg=BytesIO()
+        Image.new("RGB",(64,64),(50,100,150)).save(jpg,format="JPEG")
+        assert api.put(path+"/frame",headers=b,content=jpg.getvalue()).status_code==404
+        assert api.put(path+"/frame",headers=a,content=jpg.getvalue()).status_code==200
+        assert api.get(path+"/frame",headers=b).headers["content-type"]=="image/jpeg"
+        assert api.get(path+"/frame",headers=c).status_code==404
+        assert api.delete(path,headers=b).status_code==404
+        assert api.put("/stories/close-friends",headers=a,json={"ids":[]}).status_code==200
+        assert api.get(path+"/frame",headers=b).status_code==404
+        assert api.get(channel,headers=b).json()["channel"] is None
+        assert api.delete(f"/profile/channel/posts/{pid}",headers=a).status_code==200
+    finally:
+        assert api.delete(path,headers=a).status_code==200
+    assert api.get(path+"/frame",headers=a).status_code==404
