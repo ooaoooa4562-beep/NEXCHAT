@@ -160,7 +160,7 @@ def history(token,chat):
         uid=identify(conn,token)
         member(conn,uid,chat)
         with conn.cursor(row_factory=dict_row) as cur:
-            rows=cur.execute("SELECT id,sender_id,body,created_at FROM messages WHERE chat_id=%s ORDER BY created_at DESC,id DESC LIMIT 100",(chat,)).fetchall()
+            rows=cur.execute("SELECT id,sender_id,CASE WHEN e2ee_nonce IS NOT NULL THEN body ELSE NULL END AS body,created_at FROM messages WHERE chat_id=%s ORDER BY created_at DESC,id DESC LIMIT 100",(chat,)).fetchall()
             return [{"id":str(r["id"]),"sender_id":str(r["sender_id"]),"body":r["body"],"created_at":r["created_at"].isoformat()} for r in reversed(rows)]
 @app.get("/chats/{chat}/messages")
 def messages(chat:UUID,credentials=Depends(bearer)):
@@ -172,8 +172,10 @@ def send(chat:UUID,data:Message,credentials=Depends(bearer)):
         member(conn,uid,chat)
         others=conn.execute("SELECT u.id,u.message_permission FROM users u JOIN chat_members m ON m.user_id=u.id WHERE m.chat_id=%s AND u.id<>%s",(chat,uid)).fetchall()
         if any(blocked(conn,uid,o[0]) or o[1]=="none" for o in others): raise HTTPException(403,"Messaging unavailable")
-        validate_envelope(data.body)
-        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body) VALUES (%s,%s,%s) RETURNING id",(chat,uid,data.body)).fetchone()
+        if conn.execute("SELECT count(*) FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=%s AND u.e2ee_public_key IS NOT NULL",(chat,)).fetchone()[0]!=2 or len(others)!=1: raise HTTPException(409,"Encryption keys unavailable")
+        nonce=validate_envelope(data.body)
+        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_nonce) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,data.body,nonce)).fetchone()
+        if not row: raise HTTPException(409,"Duplicate encrypted message")
         return {"id":str(row[0])}
 @app.websocket("/ws/chats/{chat}")
 async def realtime(ws:WebSocket,chat:UUID):
@@ -268,8 +270,12 @@ def peer_key(chat:UUID,credentials=Depends(bearer)):
 def validate_envelope(body):
     try:
         data=json.loads(body)
-        if set(data)!= {"v","n","c","t"} or data["v"]!=1: raise ValueError()
-        if len(base64.b64decode(data["n"],validate=True))!=12 or len(base64.b64decode(data["t"],validate=True))!=16 or not base64.b64decode(data["c"],validate=True): raise ValueError()
+        if not isinstance(data,dict) or set(data)!= {"v","n","c","t"} or type(data["v"]) is not int or data["v"]!=1: raise ValueError()
+        if not all(isinstance(data[k],str) for k in ("n","c","t")): raise ValueError()
+        parts=[base64.b64decode(data[k],validate=True) for k in ("n","t","c")]
+        if any(base64.b64encode(b).decode()!=data[k] for k,b in zip(("n","t","c"),parts)): raise ValueError()
+        if len(parts[0])!=12 or len(parts[1])!=16 or not parts[2]: raise ValueError()
+        return parts[0]
     except (ValueError,TypeError,KeyError):
         raise HTTPException(422,"Encrypted envelope required")
 
