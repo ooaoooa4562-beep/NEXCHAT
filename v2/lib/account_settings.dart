@@ -8,6 +8,7 @@ import 'chat_preferences.dart';
 import 'privacy_settings.dart';
 import 'profile_music.dart';
 import 'debug_menu.dart';
+import 'experimental_settings.dart';
 
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
@@ -33,7 +34,10 @@ class _AccountSettingsState extends State<AccountSettings> {
     bio=TextEditingController(text:profile['bio']??'');
     username=TextEditingController(text:profile['username']??'');
     avatar=profile['avatar'] as String?;
+    for(final c in [first,last,bio,username]){c.addListener(profileChanged);}
   }
+  void profileChanged(){if(mounted)setState((){});}
+  bool get dirty=>first.text.trim()!=(profile['first_name']??'')||last.text.trim()!=(profile['last_name']??'')||bio.text.trim()!=(profile['bio']??'')||username.text.trim().replaceFirst(RegExp(r'^@'),'')!=(profile['username']??'')||avatar!=profile['avatar'];
   @override void dispose(){first.dispose();last.dispose();bio.dispose();username.dispose();super.dispose();}
   Future<Map<String,dynamic>> api(String path,{Map<String,dynamic>? body}) async {
     final uri=Uri.parse('${widget.base}$path');
@@ -84,7 +88,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     finally{if(mounted)setState(()=>busy=false);}
   }
   Future<void> openDebug() async {if(busy)return;await Navigator.push(context,MaterialPageRoute(builder:(_)=>DebugMenu(prefs:widget.prefs,base:widget.base,reloadChats:widget.reloadChats,clearChats:widget.clearChats,addContact:widget.addContact)));if(mounted)setState((){});}
-  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Настройки NEXCHAT')),body:ListView(padding:const EdgeInsets.all(20),children:[
+  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Настройки NEXCHAT'),actions:[DoneAction(blue:!widget.prefs.experimental||widget.prefs.doneBlue,circle:!widget.prefs.experimental||widget.prefs.doneCircle,dirty:dirty,onPressed:busy?null:save)]),body:ListView(padding:const EdgeInsets.all(20),children:[
     Center(child:CircleAvatar(radius:48,backgroundImage:avatar==null?null:MemoryImage(base64Decode(avatar!)),child:avatar==null?const Icon(Icons.person,size:48):null)),
     Center(child:TextButton(onPressed:busy?null:pick,child:const Text('Выбрать фотографию'))),
     if(avatar!=null)TextButton(onPressed:busy?null:()=>setState(()=>avatar=null),child:const Text('Удалить фотографию')),
@@ -92,12 +96,11 @@ class _AccountSettingsState extends State<AccountSettings> {
     TextField(controller:last,maxLength:64,decoration:const InputDecoration(labelText:'Фамилия')),
     TextField(controller:username,maxLength:32,decoration:const InputDecoration(labelText:'Username',prefixText:'@')),
     TextField(controller:bio,maxLength:250,maxLines:3,decoration:const InputDecoration(labelText:'О себе')),
-    FilledButton(onPressed:busy?null:save,child:const Text('Сохранить профиль')),
     const Divider(height:40),
     ListTile(leading:const Icon(Icons.library_music),title:const Text('Музыка в профиле'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>OwnMusic(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),
     ListTile(leading:const Icon(Icons.folder_outlined),title:const Text('Папки с чатами'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>FolderSettings(prefs:widget.prefs,chats:widget.chats)))),
-    ListTile(leading:const Icon(Icons.shield_outlined),title:const Text('Приватность, чёрный список и устройства'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PrivacySettings(base:widget.base,token:widget.token)))),
+    ListTile(leading:const Icon(Icons.shield_outlined),title:const Text('Приватность, чёрный список и устройства'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PrivacySettings(base:widget.base,token:widget.token,prefs:widget.prefs)))),
     Text('Конфиденциальность и безопасность',style:Theme.of(context).textTheme.titleLarge),
     ListTile(leading:const Icon(Icons.cloud_outlined),title:const Text('Облачный пароль'),subtitle:Text(profile['cloud_password_enabled']==true?'Включён':'Выключен'),onTap:busy?null:cloud),
     ListTile(leading:const Icon(Icons.pin_outlined),title:const Text('Код-пароль приложения'),subtitle:const Text('Локальная блокировка'),onTap:busy?null:()=>configurePin(context,profile['id'].toString())),
