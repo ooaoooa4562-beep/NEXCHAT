@@ -11,6 +11,7 @@ import 'attachments.dart';
 import 'profile_music.dart';
 import 'social_extras.dart';
 import 'profile_tools.dart';
+import 'nex_live.dart';
 import 'package:image/image.dart' as img;
 
 class StoriesApi {
@@ -136,6 +137,7 @@ class _StoryStripState extends State<StoryStrip>{
    if(error!=null)TextButton(onPressed:load,child:Text(error!)),
    SizedBox(height:104,child:ListView(scrollDirection:Axis.horizontal,padding:const EdgeInsets.all(8),children:[
     if(widget.composer)tile('Моя история',Icons.add,true,compose),
+    if(widget.composer&&widget.owner==null)tile('Эфиры',Icons.sensors,true,()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>NexLive(api:widget.api.api)))),
     for(final g in grouped.values)tile(g.first['own']==true?'Мои истории':'@'+g.first['username'].toString(),Icons.person,g.any((s)=>s['seen']!=true),()=>view(g)),
     if(!widget.composer&&grouped.isEmpty)const Center(child:Text('Нет активных историй'))
    ]))
