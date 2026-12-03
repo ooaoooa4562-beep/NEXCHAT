@@ -1,0 +1,31 @@
+name: NEXCHAT v2 E2EE checks
+on:
+  push:
+    paths:
+      - 'v2/**'
+      - '.github/workflows/nexchat-e2ee.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  flutter-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - run: flutter test test/e2ee_test.dart
+  python-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m py_compile v2/server/main.py
