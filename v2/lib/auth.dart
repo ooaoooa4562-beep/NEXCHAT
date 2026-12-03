@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'local_lock.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -29,7 +30,7 @@ class _AuthGateState extends State<AuthGate> {
     if(busy||!form.currentState!.validate())return;
     setState((){busy=true;error=null;});
     try {
-      final data=await request(register?'/auth/register':'/auth/login',post:true,body:{'email':email.text.trim(),'password':password.text,if(register)'username':username.text.trim(),if(!register&&cloudRequired)'cloud_password':cloud.text});
+      final data=await request(register?'/auth/register':'/auth/login',post:true,body:{'email':email.text.trim(),'password':password.text,if(register)'username':username.text.trim(),if(!register&&cloudRequired)'cloud_password':cloud.text,if(!register)'device_name':'NEXCHAT / '+Platform.operatingSystem});
       if(data['verification_required']==true){if(mounted)setState((){verifying=true;register=false;});return;}
       if(data['cloud_password_required']==true){if(mounted)setState(()=>cloudRequired=true);return;}
       final access=data['access_token'] as String;
