@@ -51,6 +51,13 @@ class _NetworkHomeState extends State<NetworkHome>{
  if(result==null||result.isEmpty)return;
  try{final r=await http.post(Uri.parse('$base/chats'),headers:headers,body:jsonEncode({'username':result})).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();await refresh();if(mounted)open({'id':jsonDecode(r.body)['id'],'title':result});}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось создать чат. Проверьте имя пользователя.')));}
  }
+ Future<void> replyToStory(Map<String,dynamic> story) async {
+  final matches=chats.where((c)=>c['peer_id'].toString()==story['user_id'].toString()).toList();
+  if(!mounted)return;
+  if(matches.isEmpty){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Откройте чат с автором истории и повторите')));return;}
+  final chat=Map<String,dynamic>.from(matches.first);
+  await Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString(),storyReply:story['id'].toString())));
+ }
  void open(Map<String,dynamic> chat){if(MediaQuery.sizeOf(context).width>=720){setState(()=>selected=chat);}else{Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString())));}}
  Future<void> debugReload() async {while(loading){await Future<void>.delayed(const Duration(milliseconds:100));if(!mounted)return;}await refresh();if(error!=null)throw StateError('Refresh failed');}
  Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];selected=null;});await debugReload();}
@@ -61,7 +68,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  final shown=chats.where((c){final id=c['id'].toString();return folder=='Архив'?prefs.archived.contains(id):!prefs.archived.contains(id)&&(folder=='Все чаты'||(prefs.folders[folder]?.contains(id)??false));}).toList();
  shown.sort((a,b)=>(prefs.pinned.contains(b['id'].toString())?1:0).compareTo(prefs.pinned.contains(a['id'].toString())?1:0));
  return Column(children:[
- StoryStrip(api:StoriesApi(ProfileApi(base,widget.token))),
+ StoryStrip(api:StoriesApi(ProfileApi(base,widget.token)),reply:replyToStory),
  SingleChildScrollView(scrollDirection:Axis.horizontal,child:Row(children:[for(final t in tabs)Padding(padding:const EdgeInsets.all(4),child:ChoiceChip(label:Text(t),selected:folder==t,onSelected:(_)=>setState(()=>folder=t)))])),
  if(error!=null)TextButton(onPressed:refresh,child:Text(error!)),
  Expanded(child:RefreshIndicator(onRefresh:refresh,child:ListView(physics:const AlwaysScrollableScrollPhysics(),children:[for(final c in shown)Dismissible(key:ValueKey(c['id']),direction:DismissDirection.endToStart,confirmDismiss:(_)async{prefs.applySwipe(c['id'].toString());return false;},background:Container(color:prefs.accent,alignment:Alignment.centerRight,padding:const EdgeInsets.all(16),child:Icon(prefs.swipe=='archive'?Icons.archive:Icons.push_pin,color:Colors.white)),child:ListTile(dense:prefs.compact,visualDensity:prefs.compact?VisualDensity.compact:VisualDensity.standard,leading:CircleAvatar(backgroundImage:c['avatar']==null?null:MemoryImage(base64Decode(c['avatar'] as String)),child:c['avatar']==null?const Icon(Icons.person):null),title:Text(c['title'].toString(),style:prefs.bold?const TextStyle(fontWeight:FontWeight.bold):null),subtitle:Text('@${c['username']??''}${prefs.three?"\n${c['bio']??'Личный чат'}":''}',maxLines:prefs.three?2:1,overflow:TextOverflow.ellipsis),isThreeLine:prefs.three,trailing:prefs.pinned.contains(c['id'].toString())?const Icon(Icons.push_pin,size:16):null,onTap:()=>open(Map<String,dynamic>.from(c))))])))
@@ -72,7 +79,8 @@ class _NetworkHomeState extends State<NetworkHome>{
 class LiveChat extends StatefulWidget{
  final MultiE2ee multi;
  final ChatPrefs prefs;final Map<String,dynamic> chat;final String token,uid;final bool embedded;
- const LiveChat({super.key,required this.multi,required this.prefs,required this.chat,required this.token,required this.uid,this.embedded=false});
+ final String? storyReply;
+ const LiveChat({super.key,required this.multi,required this.prefs,required this.chat,required this.token,required this.uid,this.embedded=false,this.storyReply});
  @override State<LiveChat> createState()=>_LiveChatState();
 }
 class _LiveChatState extends State<LiveChat>{
@@ -88,6 +96,7 @@ class _LiveChatState extends State<LiveChat>{
      final text=await draft.load();
      if(!mounted)return;
      input.text=text;
+     if(widget.storyReply!=null){input.text='[Ответ на историю ${widget.storyReply}]\n$text';}
      input.addListener(onDraftChanged);
      setState(()=>draftReady=true);
    } catch (_) {
@@ -140,6 +149,13 @@ class _LiveChatState extends State<LiveChat>{
    if(!mounted||disposed||!widget.prefs.autoReply||!widget.prefs.premium||verifiedRoster!=roster||WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed||ModalRoute.of(context)?.isCurrent!=true)return;
    await http.post(Uri.parse('$base$path/messages'),headers:headers,body:jsonEncode({'body':envelope})).timeout(const Duration(seconds:30));
   }catch(_){}finally{replyBusy=false;}
+ }
+ Future<void> quickReplies() async {
+  if(!draftReady)return;
+  final reply=await showModalBottomSheet<String>(context:context,builder:(c)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[const ListTile(title:Text('Быстрые ответы · локальные шаблоны')),for(final t in const ['Спасибо!','Хорошо, договорились.','Сейчас не могу, отвечу позже.','Можешь уточнить?'])ListTile(title:Text(t),onTap:()=>Navigator.pop(c,t))])));
+  if(reply==null||!mounted)return;
+  final next=input.text.isEmpty?reply:'${input.text} $reply';
+  if(utf8.encode(next).length<=widget.prefs.textLimit){input.text=next;input.selection=TextSelection.collapsed(offset:next.length);}
  }
  Future<void> chooseEmoji() async {
   if(!widget.prefs.premium)return;
@@ -413,7 +429,7 @@ class _LiveChatState extends State<LiveChat>{
  ])),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:widget.prefs.textLimit,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:widget.prefs.textLimit,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
  ]));
  }
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
