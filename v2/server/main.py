@@ -132,7 +132,7 @@ def member(conn, uid, chat):
 class Direct(BaseModel):
     username: str = Field(pattern=r"^[a-z0-9_]{3,32}$")
 class Message(BaseModel):
-    body: str = Field(min_length=1,max_length=10000)
+    body: str = Field(min_length=1,max_length=48000)
 @app.post("/chats")
 def direct(data:Direct, credentials=Depends(bearer)):
     with db() as conn:
@@ -160,7 +160,7 @@ def history(token,chat):
         uid=identify(conn,token)
         member(conn,uid,chat)
         with conn.cursor(row_factory=dict_row) as cur:
-            rows=cur.execute("SELECT id,sender_id,CASE WHEN e2ee_nonce IS NOT NULL THEN body ELSE NULL END AS body,created_at FROM messages WHERE chat_id=%s ORDER BY created_at DESC,id DESC LIMIT 100",(chat,)).fetchall()
+            rows=cur.execute("SELECT id,sender_id,CASE WHEN e2ee_nonce IS NOT NULL OR e2ee_message_id IS NOT NULL THEN body ELSE NULL END AS body,created_at FROM messages WHERE chat_id=%s ORDER BY created_at DESC,id DESC LIMIT 100",(chat,)).fetchall()
             return [{"id":str(r["id"]),"sender_id":str(r["sender_id"]),"body":r["body"],"created_at":r["created_at"].isoformat()} for r in reversed(rows)]
 @app.get("/chats/{chat}/messages")
 def messages(chat:UUID,credentials=Depends(bearer)):
@@ -172,9 +172,13 @@ def send(chat:UUID,data:Message,credentials=Depends(bearer)):
         member(conn,uid,chat)
         others=conn.execute("SELECT u.id,u.message_permission FROM users u JOIN chat_members m ON m.user_id=u.id WHERE m.chat_id=%s AND u.id<>%s",(chat,uid)).fetchall()
         if any(blocked(conn,uid,o[0]) or o[1]=="none" for o in others): raise HTTPException(403,"Messaging unavailable")
-        if conn.execute("SELECT count(*) FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=%s AND u.e2ee_public_key IS NOT NULL",(chat,)).fetchone()[0]!=2 or len(others)!=1: raise HTTPException(409,"Encryption keys unavailable")
-        nonce=validate_envelope(data.body)
-        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_nonce) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,data.body,nonce)).fetchone()
+        if len(others)!=1: raise HTTPException(409,"Direct chats only")
+        for owner in sorted([str(uid),str(others[0][0])]):
+            lock_devices(conn,owner)
+        device=bound_device(conn,credentials.credentials,uid)
+        roster=active_roster(conn,chat)
+        mid=validate_multi(data.body,chat,device,roster)
+        row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id) VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,data.body,device["id"],mid)).fetchone()
         if not row: raise HTTPException(409,"Duplicate encrypted message")
         return {"id":str(row[0])}
 @app.websocket("/ws/chats/{chat}")
@@ -400,3 +404,123 @@ def revoke_session(target:UUID,credentials=Depends(bearer)):
         uid=identify(conn,credentials.credentials)
         conn.execute("DELETE FROM sessions WHERE user_id=%s AND public_id=%s AND token_hash<>%s",(uid,target,digest(credentials.credentials)))
     return {"ok":True}
+
+# E2EE v2: device-specific encryption and signing keys.
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.exceptions import InvalidSignature
+
+def canonical(value):
+    return json.dumps(value,ensure_ascii=False,separators=(",",":"))
+
+def strict_bytes(value,n):
+    if not isinstance(value,str): raise ValueError()
+    raw=base64.b64decode(value,validate=True)
+    if len(raw)!=n or base64.b64encode(raw).decode()!=value: raise ValueError()
+    return raw
+
+def verify_sig(key,signature,parts):
+    try:
+        Ed25519PublicKey.from_public_bytes(strict_bytes(key,32)).verify(strict_bytes(signature,64),canonical(parts).encode())
+    except (InvalidSignature,ValueError,TypeError):
+        raise HTTPException(403,"Device signature invalid")
+
+def lock_devices(conn,uid):
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,23))",(str(uid),))
+
+def bound_device(conn,token,uid):
+    with conn.cursor(row_factory=dict_row) as cur:
+        row=cur.execute("SELECT d.id,d.user_id,d.encryption_key,d.signing_key FROM sessions s JOIN e2ee_devices d ON d.id=s.e2ee_device_id WHERE s.token_hash=%s AND s.user_id=%s AND s.expires_at>now() AND d.user_id=s.user_id AND d.state='active'",(digest(token),uid)).fetchone()
+    if not row: raise HTTPException(403,"Approve this device first")
+    return row
+
+def active_roster(conn,chat):
+    with conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute("SELECT d.id,d.user_id,d.encryption_key,d.signing_key FROM e2ee_devices d JOIN chat_members m ON m.user_id=d.user_id WHERE m.chat_id=%s AND d.state='active' ORDER BY d.id",(chat,)).fetchall()
+
+class DeviceRegister(BaseModel):
+    encryption_key: str = Field(min_length=44,max_length=44)
+    signing_key: str = Field(min_length=44,max_length=44)
+    signature: str = Field(min_length=88,max_length=88)
+    label: str = Field(min_length=1,max_length=80)
+
+@app.put("/e2ee/device")
+def register_device(data:DeviceRegister,credentials=Depends(bearer)):
+    token=credentials.credentials
+    try: strict_bytes(data.encryption_key,32);strict_bytes(data.signing_key,32)
+    except ValueError: raise HTTPException(422,"Invalid key")
+    verify_sig(data.signing_key,data.signature,["NEXCHAT/device/register/v2",digest(token),data.encryption_key,data.signing_key])
+    with db() as conn:
+        uid=identify(conn,token)
+        lock_devices(conn,uid)
+        row=conn.execute("SELECT id,state,encryption_key FROM e2ee_devices WHERE user_id=%s AND signing_key=%s",(uid,data.signing_key)).fetchone()
+        if row:
+            if row[1]=="revoked" or row[2]!=data.encryption_key: raise HTTPException(409,"Device revoked or key mismatch")
+            did,state=row[:2]
+        else:
+            count=conn.execute("SELECT count(*) FROM e2ee_devices WHERE user_id=%s",(uid,)).fetchone()[0]
+            active=conn.execute("SELECT count(*) FROM e2ee_devices WHERE user_id=%s AND state IN ('pending','active')",(uid,)).fetchone()[0]
+            if active>=5: raise HTTPException(409,"Device limit reached")
+            if count and not conn.execute("SELECT 1 FROM e2ee_devices WHERE user_id=%s AND state='active'",(uid,)).fetchone(): raise HTTPException(409,"No trusted device remains")
+            legacy=conn.execute("SELECT e2ee_public_key FROM users WHERE id=%s",(uid,)).fetchone()[0]
+            if count==0 and legacy and legacy!=data.encryption_key: raise HTTPException(409,"Use original encryption device first")
+            state="active" if count==0 else "pending"
+            try:
+                did=conn.execute("INSERT INTO e2ee_devices(user_id,encryption_key,signing_key,label,state) VALUES (%s,%s,%s,%s,%s) RETURNING id",(uid,data.encryption_key,data.signing_key,data.label,state)).fetchone()[0]
+            except UniqueViolation: raise HTTPException(409,"Device key already registered")
+        conn.execute("UPDATE sessions SET e2ee_device_id=%s WHERE token_hash=%s AND user_id=%s",(did,digest(token),uid))
+        return {"id":str(did),"state":state}
+
+@app.get("/e2ee/devices")
+def devices(credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        with conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute("SELECT d.id,d.label,d.state,d.encryption_key,d.signing_key,d.id=s.e2ee_device_id AS current FROM e2ee_devices d JOIN sessions s ON s.user_id=d.user_id WHERE d.user_id=%s AND s.token_hash=%s ORDER BY d.created_at",(uid,digest(credentials.credentials))).fetchall()
+
+class DeviceAction(BaseModel):
+    signature: str = Field(min_length=88,max_length=88)
+
+@app.post("/e2ee/devices/{target}/{action}")
+def change_device(target:UUID,action:Literal["approve","revoke"],data:DeviceAction,credentials=Depends(bearer)):
+    token=credentials.credentials
+    with db() as conn:
+        uid=identify(conn,token)
+        lock_devices(conn,uid)
+        actor=bound_device(conn,token,uid)
+        row=conn.execute("SELECT encryption_key,signing_key,state FROM e2ee_devices WHERE id=%s AND user_id=%s",(target,uid)).fetchone()
+        if not row or target==actor["id"]: raise HTTPException(404,"Device unavailable")
+        verify_sig(actor["signing_key"],data.signature,["NEXCHAT/device/action/v2",digest(token),action,str(actor["id"]),str(target),row[0],row[1]])
+        if action=="approve" and row[2]=="pending":
+            conn.execute("UPDATE e2ee_devices SET state='active' WHERE id=%s",(target,))
+        elif action=="revoke" and row[2]!="revoked":
+            conn.execute("UPDATE e2ee_devices SET state='revoked' WHERE id=%s",(target,))
+            conn.execute("DELETE FROM sessions WHERE e2ee_device_id=%s AND user_id=%s",(target,uid))
+        else: raise HTTPException(409,"Invalid device state")
+    return {"ok":True}
+
+@app.get("/chats/{chat}/devices")
+def chat_devices(chat:UUID,credentials=Depends(bearer)):
+    token=credentials.credentials
+    with db() as conn:
+        uid=identify(conn,token)
+        member(conn,uid,chat)
+        bound_device(conn,token,uid)
+        return active_roster(conn,chat)
+
+def validate_multi(body,chat,device,roster):
+    try:
+        outer=json.loads(body)
+        if type(outer) is not dict or set(outer)!={"v","payload","sig"} or outer["v"]!=2 or not isinstance(outer["payload"],str): raise ValueError()
+        p=json.loads(outer["payload"])
+        if set(p)!={"id","sender","boxes"} or p["sender"]!=str(device["id"]): raise ValueError()
+        mid=UUID(p["id"])
+        if str(mid)!=p["id"]: raise ValueError()
+        expected={str(r["id"]) for r in roster}
+        if len({r["user_id"] for r in roster})!=2 or not isinstance(p["boxes"],dict) or set(p["boxes"])!=expected: raise HTTPException(409,"Device list changed")
+        for box in p["boxes"].values():
+            if not isinstance(box,str): raise ValueError()
+            validate_envelope(box)
+        verify_sig(device["signing_key"],outer["sig"],["NEXCHAT/message/v2",str(chat),outer["payload"]])
+        return mid
+    except (ValueError,TypeError,KeyError,AttributeError):
+        raise HTTPException(422,"Invalid device envelope")
