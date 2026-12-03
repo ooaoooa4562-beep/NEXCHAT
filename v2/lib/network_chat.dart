@@ -10,6 +10,8 @@ import 'attachments.dart';
 import 'contact_profile.dart';
 import 'profile_music.dart';
 import 'message_capture.dart';
+import 'premium.dart';
+import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'dart:convert';
@@ -37,7 +39,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  @override void dispose(){timer?.cancel();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
  Future<void> refresh() async {
  if(loading)return;loading=true;
- try{final r=await http.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted)setState((){chats=jsonDecode(r.body) as List;error=null;prefs.recordDiagnostic('chats.ok');});}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
+ try{final r=await http.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted)setState((){chats=jsonDecode(r.body) as List;error=null;prefs.recordDiagnostic('chats.ok');});if(mounted){try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
  }
  Future<void> add() async {
  String name='';
@@ -110,6 +112,39 @@ class _LiveChatState extends State<LiveChat>{
  List<Map<String,dynamic>>? verifiedRoster,candidateRoster;
  String? safetyCode,keyError;
  int generation=0,historyVersion=0;
+ String? lastIncoming;
+ bool replyBaseline=false,replyBusy=false;
+ Future<void> maybeReply(List<Map<String,dynamic>> rows) async {
+  if(rows.isEmpty)return;
+  final m=rows.last,id=m['id'].toString();
+  if(!replyBaseline){replyBaseline=true;lastIncoming=id;return;}
+  if(lastIncoming==id)return;
+  lastIncoming=id;
+  if(replyBusy||sending||disposed||!mounted||!widget.prefs.premium||!widget.prefs.autoReply||m['verified']!=true||m['sender_id']==widget.uid||m['file']!=null||m['body'].toString().startsWith('[Автоответ]')||WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed||ModalRoute.of(context)?.isCurrent!=true)return;
+  final roster=verifiedRoster;if(roster==null)return;
+  final text='[Автоответ] '+widget.prefs.autoReplyText.trim();
+  if(utf8.encode(text).length>600)return;
+  replyBusy=true;
+  try{
+   final fresh=await widget.multi.roster(chatId);
+   if(!await widget.multi.trusted(chatId,fresh))return;
+   final envelope=await widget.multi.encrypt(text,chatId,fresh);
+   if(!mounted||disposed||verifiedRoster!=roster||!widget.prefs.premium||!widget.prefs.autoReply||WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed||ModalRoute.of(context)?.isCurrent!=true)return;
+   final r=await http.post(Uri.parse('$base$path/premium/auto-reply'),headers:headers,body:jsonEncode({'message_id':id})).timeout(const Duration(seconds:15));
+   if(r.statusCode!=200||(jsonDecode(r.body) as Map)['claimed']!=true)return;
+   if(!mounted||disposed||!widget.prefs.autoReply||!widget.prefs.premium||verifiedRoster!=roster||WidgetsBinding.instance.lifecycleState!=AppLifecycleState.resumed||ModalRoute.of(context)?.isCurrent!=true)return;
+   await http.post(Uri.parse('$base$path/messages'),headers:headers,body:jsonEncode({'body':envelope})).timeout(const Duration(seconds:30));
+  }catch(_){}finally{replyBusy=false;}
+ }
+ Future<void> chooseEmoji() async {
+  if(!widget.prefs.premium)return;
+  final emoji=await showModalBottomSheet<String>(context:context,builder:(c)=>SafeArea(child:Padding(padding:const EdgeInsets.all(20),child:Wrap(spacing:8,runSpacing:8,children:[for(final e in premiumEmoji)TextButton(onPressed:()=>Navigator.pop(c,e),child:Text(e,style:const TextStyle(fontSize:30)))]))));
+  if(emoji==null||!mounted||!widget.prefs.premium)return;
+  final sel=input.selection,old=input.text;
+  final start=sel.isValid?sel.start:old.length,end=sel.isValid?sel.end:old.length;
+  final next=old.replaceRange(start,end,emoji);
+  if(utf8.encode(next).length<=widget.prefs.textLimit)input.value=TextEditingValue(text:next,selection:TextSelection.collapsed(offset:start+emoji.length));
+ }
  String get chatId=>widget.chat['id'].toString();
  String get path=>'/chats/$chatId';
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
@@ -117,7 +152,7 @@ class _LiveChatState extends State<LiveChat>{
  Future<void> prepare() async {
  if(preparing||disposed)return;
  setState((){preparing=true;keyError=null;verifiedRoster=null;candidateRoster=null;safetyCode=null;connected=false;messages=[];});
- generation++;retry?.cancel();final old=socket;socket=null;
+ replyBaseline=false;generation++;retry?.cancel();final old=socket;socket=null;
  try{
   await old?.close();
   final device=await widget.multi.register('NEXCHAT / ${Platform.operatingSystem}');
@@ -166,7 +201,7 @@ class _LiveChatState extends State<LiveChat>{
  try{
  final rows=jsonDecode(event as String) as List;
  final clear=await decodePage(rows,roster);
- if(mounted&&!disposed&&attempt==generation&&version==historyVersion)setState((){messages=clear;connected=true;});
+ if(mounted&&!disposed&&attempt==generation&&version==historyVersion){setState((){messages=clear;connected=true;});unawaited(maybeReply(clear));}
  }catch(_){if(mounted&&!disposed&&attempt==generation)setState(()=>connected=false);}
  }
  Future<List<Map<String,dynamic>>> decodePage(List rows,List<Map<String,dynamic>> roster) async {
@@ -284,6 +319,102 @@ class _LiveChatState extends State<LiveChat>{
      final bytes=await boundedRead(response,file.size+28).timeout(const Duration(seconds:90));
      final clear=await file.open(bytes,chatId);
      if(!mounted)return;
+     if(widget.prefs.premium&&Platform.isAndroid&&RegExp(r'\\.mp4
+       await showModalBottomSheet<void>(context:context,isScrollControlled:true,builder:(_)=>RecordedPlayback(bytes:clear,video:isRecordedVideo(file.name)));
+     }else{
+       await FilePicker.platform.saveFile(dialogTitle:'Сохранить расшифрованный файл',fileName:file.name,bytes:clear);
+     }
+   }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось проверить или сохранить файл')));}
+   finally{client.close(force:true);transfer=null;if(mounted)setState(()=>sending=false);}
+ }
+ Future<void> messageMenu(Map<String,dynamic> message) async {
+   final own=message['sender_id']==widget.uid;
+   final saved=message['saved']==true,pinned=message['pinned']==true;
+   final action=await showModalBottomSheet<String>(context:context,builder:(c)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
+     ListTile(leading:const Icon(Icons.bookmark_outline),title:Text(saved?'Убрать из избранного':'Добавить в избранное'),onTap:()=>Navigator.pop(c,saved?'unsave':'save')),
+     ListTile(leading:const Icon(Icons.push_pin_outlined),title:Text(pinned?'Открепить':'Закрепить в чате'),onTap:()=>Navigator.pop(c,pinned?'unpin':'pin')),
+     ListTile(leading:const Icon(Icons.visibility_off_outlined),title:const Text('Удалить у себя'),onTap:()=>Navigator.pop(c,'hide')),
+     if(own)ListTile(leading:const Icon(Icons.delete_outline),title:const Text('Удалить у всех'),onTap:()=>Navigator.pop(c,'remove')),
+   ])));
+   if(action==null||!mounted)return;
+   if(action=='hide'||action=='remove'){
+     final confirmed=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
+       title:Text(action=='hide'?'Удалить у себя?':'Удалить у всех?'),
+       content:Text(action=='hide'?'Сообщение исчезнет на ваших устройствах.':'Сообщение будет удалено из истории участников.'),
+       actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Удалить'))],
+     ));
+     if(confirmed!=true||!mounted)return;
+   }
+   try{
+     final uri=Uri.parse('$base$path/messages/${message['id']}');
+     final r=await http.put(uri,headers:headers,body:jsonEncode({'action':action})).timeout(const Duration(seconds:30));
+     if(r.statusCode!=200)throw StateError('Действие недоступно');
+     if(mounted && (action=='hide'||action=='remove'))setState(()=>messages.removeWhere((m)=>m['id']==message['id']));
+   }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось изменить сообщение')));}
+ }
+ void reconnect(int attempt){
+ if(!mounted||disposed||attempt!=generation||verifiedRoster==null)return;
+ setState(()=>connected=false);retry?.cancel();retry=Timer(const Duration(seconds:5),connect);
+ }
+ Future<void> send() async{
+ final body=input.text.trim(),roster=verifiedRoster;
+ if(body.isEmpty||sending||roster==null||disposed)return;
+ if(utf8.encode(body).length>widget.prefs.textLimit){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Сообщение слишком длинное')));return;}
+ setState(()=>sending=true);
+ try{
+  final fresh=await widget.multi.roster(chatId);
+  if(!await widget.multi.trusted(chatId,fresh)){await prepare();return;}
+  final envelope=await widget.multi.encrypt(body,chatId,fresh);
+  if(disposed||verifiedRoster!=roster)return;
+  final r=await http.post(Uri.parse('$base$path/messages'),headers:headers,body:jsonEncode({'body':envelope})).timeout(const Duration(seconds:30));
+  if(r.statusCode==409){await prepare();return;}
+  if(r.statusCode!=201)throw Exception();
+  if(mounted&&!disposed&&input.text.trim()==body){input.clear();persistDraft();}
+ }catch(_){if(mounted&&!disposed)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Зашифрованное сообщение не отправлено')));}
+ finally{if(mounted&&!disposed)setState(()=>sending=false);}
+ }
+ @override void dispose(){disposed=true;transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ @override Widget build(BuildContext context){
+ final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:InkWell(onTap:openContact,child:Row(children:[CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),const SizedBox(width:10),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),Text(verifiedRoster==null?'Ключи не подтверждены':connected?'E2EE · ключ подтверждён':'E2EE · подключение…',style:const TextStyle(fontSize:12))]))])),actions:[if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
+ PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
+ PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
+ PopupMenuItem(value:HistoryView.pinned,child:Text('Закреплённые сообщения'))]),if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock))]);
+ final Widget body;
+ if(verifiedRoster==null){
+ body=Center(child:Padding(padding:const EdgeInsets.all(24),child:Column(mainAxisSize:MainAxisSize.min,children:[
+ const Icon(Icons.lock_outline,size:56),
+ if(preparing)const CircularProgressIndicator(),
+ Text(keyError??'Для переписки необходимо подтвердить ключ собеседника.',textAlign:TextAlign.center),
+ if(safetyCode!=null)FilledButton(onPressed:preparing?null:verify,child:const Text('Сравнить код безопасности')),
+ TextButton(onPressed:preparing?null:prepare,child:const Text('Обновить ключи'))
+ ])));
+ }else{
+ body=Container(decoration:widget.prefs.background(),child:Column(children:[
+ Expanded(child:ListView(reverse:true,padding:const EdgeInsets.all(16),children:[
+ for(final m in messages.reversed)GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:()=>messageMenu(m),onSecondaryTap:()=>messageMenu(m),child:Align(alignment:m['sender_id']==widget.uid?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:const EdgeInsets.all(4),padding:EdgeInsets.all(widget.prefs.compact?8:12),decoration:BoxDecoration(color:m['sender_id']==widget.uid?widget.prefs.accent:const Color(0xff263747),borderRadius:BorderRadius.circular(widget.prefs.radius)),child:Text(m['file']==null?m['body'].toString():isRecordedVoice((m['file'] as PrivateAttachment).name)?'🎙 Голосовое сообщение · Воспроизвести':isRecordedVideo((m['file'] as PrivateAttachment).name)?'🎥 Видеосообщение · Открыть':'📎 ${m["body"]} · Скачать',style:TextStyle(color:Colors.white,fontSize:widget.prefs.size,fontWeight:widget.prefs.bold?FontWeight.bold:FontWeight.normal)))))
+ ])),
+ if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
+ SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:widget.prefs.textLimit,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
+ ]));
+ }
+ final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
+ return widget.embedded?Column(children:[bar,Expanded(child:content)]):Scaffold(appBar:bar,body:content);
+ }
+}
+,caseSensitive:false).hasMatch(file.name)){
+       final dir=await Directory.systemTemp.createTemp('nexchat-quality-');
+       try{
+         final temp=File('${dir.path}/video.mp4');await temp.writeAsBytes(clear,flush:true);
+         Map<String,dynamic>? info;
+         try{info=await const MethodChannel('nexchat/capture').invokeMapMethod<String,dynamic>('metadata',{'path':temp.path});}catch(_){}
+         if(!mounted)return;
+         final details=info==null?'Характеристики неизвестны':'${info['width']}×${info['height']} · ${(info['fps'] as num).toStringAsFixed(1)} FPS';
+         final export=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(title:const Text('NEXUS Premium · оригинал видео'),content:Text('$details\nСохранение без перекодирования. 2K и 120 FPS доступны, если присутствуют в исходном файле.'),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Открыть / обычное действие')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Скачать оригинал'))]));
+         if(export==true&&mounted){await FilePicker.platform.saveFile(dialogTitle:'Сохранить оригинал видео',fileName:file.name,bytes:clear);return;}
+       }finally{try{await dir.delete(recursive:true);}catch(_){}}
+     }
+     if(!mounted)return;
      if(isRecordedVoice(file.name)||(isRecordedVideo(file.name)&&Platform.isAndroid)){
        await showModalBottomSheet<void>(context:context,isScrollControlled:true,builder:(_)=>RecordedPlayback(bytes:clear,video:isRecordedVideo(file.name)));
      }else{
@@ -324,7 +455,7 @@ class _LiveChatState extends State<LiveChat>{
  Future<void> send() async{
  final body=input.text.trim(),roster=verifiedRoster;
  if(body.isEmpty||sending||roster==null||disposed)return;
- if(utf8.encode(body).length>2800){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Сообщение слишком длинное')));return;}
+ if(utf8.encode(body).length>widget.prefs.textLimit){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Сообщение слишком длинное')));return;}
  setState(()=>sending=true);
  try{
   final fresh=await widget.multi.roster(chatId);
@@ -360,7 +491,7 @@ class _LiveChatState extends State<LiveChat>{
  ])),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:2800,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:TextField(controller:input,enabled:draftReady,maxLength:widget.prefs.textLimit,decoration:const InputDecoration(hintText:'Зашифрованное сообщение',counterText:''),onSubmitted:(_)=>send())),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),IconButton(onPressed:sending?null:send,icon:const Icon(Icons.send))])))
  ]));
  }
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
