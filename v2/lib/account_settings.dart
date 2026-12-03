@@ -9,6 +9,7 @@ import 'privacy_settings.dart';
 import 'profile_music.dart';
 import 'debug_menu.dart';
 import 'experimental_settings.dart';
+import 'premium.dart';
 
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
@@ -97,6 +98,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     TextField(controller:username,maxLength:32,decoration:const InputDecoration(labelText:'Username',prefixText:'@')),
     TextField(controller:bio,maxLength:250,maxLines:3,decoration:const InputDecoration(labelText:'О себе')),
     const Divider(height:40),
+    ListTile(leading:const Icon(Icons.workspace_premium,color:Color(0xff9673ee)),title:const Text('NEXUS Premium'),subtitle:Text(widget.prefs.premium?'Активна':r'$0.99 / месяц'),onTap:()async{await Navigator.push(context,MaterialPageRoute(builder:(_)=>PremiumScreen(prefs:widget.prefs,base:widget.base,token:widget.token)));if(mounted)setState((){});}),
     ListTile(leading:const Icon(Icons.library_music),title:const Text('Музыка в профиле'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>OwnMusic(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),
     ListTile(leading:const Icon(Icons.folder_outlined),title:const Text('Папки с чатами'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>FolderSettings(prefs:widget.prefs,chats:widget.chats)))),
