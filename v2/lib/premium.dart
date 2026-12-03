@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
 import 'chat_preferences.dart';
+import 'play_billing.dart';
 
 Future<void> refreshPremium(ChatPrefs prefs,String base,String token)async{
  final u=Uri.parse('$base/premium');
@@ -15,7 +16,8 @@ const premiumEmoji=['🤩','🥳','😎','🫠','🫡','🤯','🥹','🫶','�
 class PremiumScreen extends StatefulWidget{
  final ChatPrefs prefs;
  final String base,token;
- const PremiumScreen({super.key,required this.prefs,required this.base,required this.token});
+ final PlayBilling billing;
+ const PremiumScreen({super.key,required this.prefs,required this.base,required this.token,required this.billing});
  @override State<PremiumScreen> createState()=>_PremiumScreenState();
 }
 class _PremiumScreenState extends State<PremiumScreen>{
@@ -23,8 +25,9 @@ class _PremiumScreenState extends State<PremiumScreen>{
  bool busy=false;
  String? status;
  ChatPrefs get p=>widget.prefs;
- @override void initState(){super.initState();reply=TextEditingController(text:p.autoReplyText);load();}
- @override void dispose(){reply.dispose();super.dispose();}
+ @override void initState(){super.initState();reply=TextEditingController(text:p.autoReplyText);widget.billing.addListener(billingChanged);widget.billing.load();}
+ void billingChanged(){if(mounted)setState((){});}
+ @override void dispose(){widget.billing.removeListener(billingChanged);reply.dispose();super.dispose();}
  Future<void> load()async{
   setState(()=>busy=true);
   try{await refreshPremium(p,widget.base,widget.token);if(mounted)setState(()=>status=null);}
@@ -43,7 +46,8 @@ class _PremiumScreenState extends State<PremiumScreen>{
  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('NEXUS Premium')),body:ListView(padding:const EdgeInsets.all(20),children:[
   const Icon(Icons.workspace_premium,size:84,color:Color(0xff9673ee)),
   Center(child:Text('NEXUS Premium',style:Theme.of(context).textTheme.headlineMedium)),
-  const Center(child:Text(r'$0.99 / месяц')),
+  Center(child:Text(widget.billing.product==null?r'$0.99 / месяц (планируемая цена)':'${widget.billing.product!.price} / месяц')),
+  const Text('Автоматическое ежемесячное продление. Отменить можно в разделе подписок Google Play.'),
   const SizedBox(height:16),
   Center(child:Text(p.premium?'Активна до ${p.premiumUntil!.toLocal()}':'Подписка не активна')),
   benefit(Icons.quickreply_outlined,'Автоответчик','Ответ в открытом чате, не чаще раза в сутки на чат'),
@@ -54,8 +58,11 @@ class _PremiumScreenState extends State<PremiumScreen>{
    const Divider(),TextField(controller:reply,maxLength:200,maxLines:3,decoration:const InputDecoration(labelText:'Текст автоответчика')),
    SwitchListTile(title:const Text('Автоответчик'),value:p.autoReply,onChanged:busy?null:save),
    TextButton(onPressed:busy?null:()=>save(p.autoReply),child:const Text('Сохранить ответ')),
-  ]else const FilledButton(onPressed:null,child:Text('Оплата пока не подключена')),
-  TextButton(onPressed:busy?null:load,child:const Text('Обновить статус подписки')),
+  ]else FilledButton(onPressed:widget.billing.available&&!widget.billing.busy&&!widget.billing.pending?widget.billing.buy:null,child:Text(widget.billing.pending?'Ожидание оплаты':'Подключить через Google Play')),
+  if(widget.billing.available)TextButton(onPressed:widget.billing.busy?null:widget.billing.restore,child:const Text('Восстановить покупки')),
+  if(widget.billing.error!=null)Text(widget.billing.error!),
+  if(widget.billing.busy)const LinearProgressIndicator(),
+  TextButton(onPressed:busy||widget.billing.busy?null:()async{await load();await widget.billing.load();},child:const Text('Обновить статус подписки')),
   if(busy)const LinearProgressIndicator(),if(status!=null)Text(status!),
  ]));
 }
