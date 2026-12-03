@@ -73,6 +73,6 @@ class _DictationSheetState extends State<_DictationSheet>{
   TextField(controller:result,enabled:!busy,minLines:2,maxLines:5,onChanged:(_)=>setState((){}),decoration:const InputDecoration(labelText:'Распознанный текст',hintText:'Здесь появится текст',border:OutlineInputBorder())),
   const SizedBox(height:12),
   FilledButton.tonal(onPressed:busy||result.text.trim().isEmpty?null:()=>Navigator.pop(context,result.text.trim()),child:const Text('Вставить в сообщение')),
- ]))));
+ ])));
 }
 bool dictationFits(TextEditingValue value,int maxBytes)=>utf8.encode(value.text).length<=maxBytes;
