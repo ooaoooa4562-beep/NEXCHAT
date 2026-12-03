@@ -615,3 +615,32 @@ def test_self_deletion_preserves_other_account_and_messages(api):
     with main.db() as conn:
         assert conn.execute("SELECT count(*) FROM messages WHERE chat_id=%s",(chat,)).fetchone()==(1,)
         assert conn.execute("SELECT count(*) FROM users WHERE id=%s",(uid,)).fetchone()==(0,)
+
+
+def test_nex_ai_editor_styles_languages_and_privacy(api,monkeypatch):
+    import requests
+    _,token=account("ai_editor")
+    a=auth(token)
+    monkeypatch.setenv("NEX_AI_API_KEY","mock-only")
+    monkeypatch.setenv("NEX_AI_MODEL","mock-model")
+    calls=[]
+    class Reply:
+        status_code=200
+        def json(self):
+            return {"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Edited text"}]}]}
+    def fake(url,**kwargs):
+        calls.append(kwargs["json"])
+        assert kwargs["json"]["store"] is False
+        assert kwargs["json"]["input"]=="Selected draft only"
+        return Reply()
+    monkeypatch.setattr(requests,"post",fake)
+    data={"text":"Selected draft only","consent":True}
+    for mode in ("viking","corp","short","biblical","create"):
+        assert api.post("/nex-ai/rewrite",headers=a,json={**data,"mode":mode}).status_code==200
+    assert api.post("/nex-ai/rewrite",headers=a,json={**data,"mode":"translate","target":"sq","emoji":True}).status_code==200
+    assert "Albanian" in calls[-1]["instructions"]
+    assert "relevant emojis" in calls[-1]["instructions"]
+    assert api.post("/nex-ai/rewrite",headers=a,json={**data,"mode":"custom","style":"Friendly and concise"}).status_code==200
+    assert "Friendly and concise" in calls[-1]["instructions"]
+    assert api.post("/nex-ai/rewrite",headers=a,json={**data,"mode":"grammar","consent":False}).status_code==422
+    assert len(calls)==7
