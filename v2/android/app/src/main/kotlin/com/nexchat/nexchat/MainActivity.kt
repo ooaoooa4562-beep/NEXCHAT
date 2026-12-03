@@ -1,5 +1,9 @@
 package com.nexchat.nexchat
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.speech.RecognizerIntent
 import android.media.MediaMetadataRetriever
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -10,8 +14,69 @@ import java.io.File
 import java.nio.ByteBuffer
 
 class MainActivity : FlutterActivity() {
+    private var speechResult: MethodChannel.Result? = null
+    private val speechRequest = 4917
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != speechRequest) return
+        val pending = speechResult ?: return
+        speechResult = null
+        if (resultCode == Activity.RESULT_OK) {
+            val words = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()?.take(3) ?: emptyList()
+            pending.success(words)
+        } else if (resultCode == Activity.RESULT_CANCELED) {
+            pending.success(emptyList<String>())
+        } else {
+            pending.error("RECOGNITION_FAILED", "Speech recognition failed", null)
+        }
+    }
+
+    override fun onDestroy() {
+        speechResult?.error("ACTIVITY_CLOSED", "Speech recognition interrupted", null)
+        speechResult = null
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "nexchat/speech").setMethodCallHandler { call, result ->
+            if (call.method != "recognize") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            if (speechResult != null) {
+                result.error("BUSY", "Recognition already active", null)
+                return@setMethodCallHandler
+            }
+            val language = call.argument<String>("language") ?: "ru-RU"
+            if (language !in setOf("ru-RU", "en-US", "uz-UZ", "kk-KZ", "tr-TR", "de-DE", "fr-FR", "es-ES")) {
+                result.error("LANGUAGE", "Unsupported language", null)
+                return@setMethodCallHandler
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "NEXCHAT · Говорите")
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            }
+            speechResult = result
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, speechRequest)
+            } catch (_: ActivityNotFoundException) {
+                speechResult = null
+                result.error("UNAVAILABLE", "No system speech recognizer", null)
+            } catch (_: SecurityException) {
+                speechResult = null
+                result.error("PERMISSION", "Speech recognition not permitted", null)
+            } catch (_: Exception) {
+                speechResult = null
+                result.error("RECOGNITION_FAILED", "Cannot start speech recognition", null)
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "nexchat/capture").setMethodCallHandler { call, result ->
             if (call.method != "metadata") {
                 result.notImplemented()
