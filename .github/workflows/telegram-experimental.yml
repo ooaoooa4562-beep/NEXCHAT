@@ -82,6 +82,7 @@ jobs:
         run: |
           [[ "$TG_API_ID" =~ ^[1-9][0-9]*$ && "$TG_API_HASH" =~ ^[a-fA-F0-9]{32}$ ]]
           flutter pub get
+          python3 tool/fix_android_webview.py
           flutter analyze
           flutter test test
           flutter build apk --debug --dart-define=TELEGRAM_API_ID="$TG_API_ID" --dart-define=TELEGRAM_API_HASH="$TG_API_HASH"
