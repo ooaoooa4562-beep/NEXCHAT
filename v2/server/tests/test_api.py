@@ -300,3 +300,43 @@ def test_google_play_entitlement(api, monkeypatch):
     data["subscriptionState"]="SUBSCRIPTION_STATE_ON_HOLD"
     assert api.post(path,headers=auth(token),json=body).json()["active"] is False
     assert api.get("/premium",headers=auth(token)).json()["active"] is False
+
+
+def test_stories_visibility_expiry_reactions_and_owner_controls(api):
+    aid,at=account("story_alice")
+    bid,bt=account("story_bob")
+    _,ct=account("story_stranger")
+    a,b,c=auth(at),auth(bt),auth(ct)
+    assert api.post("/chats",headers=a,json={"username":"story_bob"}).status_code==200
+    def publish(audience):
+        response=api.post("/stories",params={"kind":"text","audience":audience},
+                          headers={**a,"X-Story-Caption":b64("Привет".encode())},content=b"")
+        assert response.status_code==201,response.text
+        return response.json()["id"]
+    private=publish("self")
+    shared=publish("chats")
+    assert {s["id"] for s in api.get("/stories",headers=a).json()}=={private,shared}
+    assert [s["id"] for s in api.get("/stories",headers=b).json()]==[shared]
+    assert api.get("/stories",headers=c).json()==[]
+    path=f"/stories/{shared}"
+    assert api.post(f"/stories/{private}/view",headers=b).status_code==404
+    assert api.post(path+"/view",headers=c).status_code==404
+    assert api.get(path+"/media",headers=c).status_code==404
+    assert api.post(path+"/view",headers=b).status_code==200
+    assert api.post(path+"/view",headers=b).status_code==200
+    assert api.put(path+"/reaction",headers=b,json={"reaction":"🔥"}).status_code==200
+    views=api.get(path+"/views",headers=a).json()
+    assert views["count"]==1 and views["viewers"][0]["reaction"]=="🔥"
+    assert api.get(path+"/views",headers=b).status_code==404
+    assert api.delete(path,headers=b).status_code==404
+    assert api.post(path+"/report",headers=b,json={"reason":"spam"}).status_code==201
+    assert api.put("/privacy/blocked/story_bob",headers=a,json={}).status_code==200
+    assert api.get("/stories",headers=b).json()==[]
+    assert api.post(path+"/view",headers=b).status_code==404
+    with main.db() as conn:
+        conn.execute("UPDATE stories SET expires_at=now()-interval '1 second' WHERE id=%s",(shared,))
+    assert api.get(path+"/views",headers=a).status_code==404
+    main.purge_expired_stories()
+    with main.db() as conn:
+        assert conn.execute("SELECT count(*) FROM stories WHERE id=%s",(shared,)).fetchone()[0]==0
+    assert api.delete(f"/stories/{private}",headers=a).status_code==200
