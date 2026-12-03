@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'chat_preferences.dart';
 import 'profile_music.dart';
@@ -27,6 +29,20 @@ class _NexStudioState extends State<NexStudio>{
   catch(_){if(mounted)setState(()=>error='Не удалось сохранить тему');}
   finally{if(mounted)setState(()=>busy=false);}
  }
+ Future<void> exportTheme()async{
+  if([accent.text,background.text,end.text].any((v)=>parse(v)==null)){setState(()=>error='Проверьте HEX-цвета');return;}
+  await Clipboard.setData(ClipboardData(text:jsonEncode({'v':1,'accent':hex(parse(accent.text)!),'background':hex(parse(background.text)!),'end':hex(parse(end.text)!),'gradient':gradient})));
+  if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Код темы скопирован')));
+ }
+ Future<void> importTheme()async{
+  try{
+   final text=(await Clipboard.getData(Clipboard.kTextPlain))?.text??'';
+   if(text.length>512)throw const FormatException();
+   final d=jsonDecode(text);
+   if(d is! Map||d['v']!=1||d['gradient'] is! bool||['accent','background','end'].any((k)=>d[k] is! String||parse(d[k] as String)==null))throw const FormatException();
+   if(mounted)setState((){accent.text=hex(parse(d['accent'] as String)!);background.text=hex(parse(d['background'] as String)!);end.text=hex(parse(d['end'] as String)!);gradient=d['gradient'] as bool;error=null;});
+  }catch(_){if(mounted)setState(()=>error='В буфере нет корректного кода темы');}
+ }
  Widget field(String title,TextEditingController c)=>TextField(controller:c,maxLength:7,decoration:InputDecoration(labelText:title,prefixText:'#'),onChanged:(_)=>setState((){}));
  @override Widget build(BuildContext context){
  final a=Color(parse(accent.text)??0xff279bd8),b=Color(parse(background.text)??0xff15212c),c=Color(parse(end.text)??0xff8b5cf6);
@@ -39,6 +55,8 @@ class _NexStudioState extends State<NexStudio>{
   const Text('Тема сохраняется на этом устройстве. Обои из галереи имеют приоритет над фоном.'),
   if(error!=null)Text(error!),if(busy)const LinearProgressIndicator(),
   FilledButton(onPressed:busy?null:()=>save(false),child:const Text('Применить тему')),
+  TextButton(onPressed:busy?null:exportTheme,child:const Text('Скопировать код темы')),
+  TextButton(onPressed:busy?null:importTheme,child:const Text('Импортировать тему из буфера')),
   TextButton(onPressed:busy?null:()=>save(true),child:const Text('Сбросить собственные цвета'))
  ]));
  }
