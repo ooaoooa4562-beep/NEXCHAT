@@ -31,6 +31,7 @@ async def session_maintenance():
         try:
             await asyncio.to_thread(purge_expired_sessions)
             await asyncio.to_thread(purge_expired_messages)
+            await asyncio.to_thread(purge_expired_stories)
         except psycopg.Error:
             logging.getLogger("nexchat").warning("Expired session cleanup deferred")
         try:
@@ -75,7 +76,7 @@ async def protect(request: Request, call_next):
     auth = request.url.path in ("/auth/login", "/auth/register", "/auth/verify", "/auth/resend")
     if not allowed(("http", ip, auth), 10 if auth else 180, 60):
         return JSONResponse({"detail":"Too many requests"}, status_code=429, headers={"Retry-After":"60"})
-    upload = request.method == "POST" and (request.url.path == "/profile/music" or re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments", request.url.path))
+    upload = request.method == "POST" and (request.url.path in ("/profile/music","/stories") or re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments", request.url.path))
     if request.method in ("POST","PUT","PATCH") and not upload:
         size = 0
         chunks = []
@@ -921,3 +922,139 @@ def refresh_play_subscriptions():
                 play_billing.store_verified(conn,uid,token,active,expiry)
         except Exception:
             logging.getLogger("nexchat").warning("Subscription refresh failed")
+
+
+# Stories are server-readable profile publications, not E2EE chat messages.
+STORY_MAX = 8 * 1024 * 1024
+STORY_VISIBLE = """(s.user_id=%s OR (s.audience='chats'
+ AND EXISTS (SELECT 1 FROM chat_members a JOIN chat_members b ON a.chat_id=b.chat_id
+             WHERE a.user_id=%s AND b.user_id=s.user_id)
+ AND NOT EXISTS (SELECT 1 FROM blocked_users bl WHERE
+    (bl.owner_id=%s AND bl.target_id=s.user_id) OR (bl.owner_id=s.user_id AND bl.target_id=%s))))"""
+
+def purge_expired_stories():
+    with db() as conn:
+        conn.execute("DELETE FROM stories WHERE id IN (SELECT id FROM stories WHERE expires_at<=now() ORDER BY expires_at LIMIT 200 FOR UPDATE SKIP LOCKED)")
+
+def story_access(conn, uid, story):
+    row=conn.execute("SELECT s.user_id,s.kind FROM stories s WHERE s.id=%s AND s.expires_at>now() AND "+STORY_VISIBLE,(story,uid,uid,uid,uid)).fetchone()
+    if not row: raise HTTPException(404,"Story unavailable")
+    return row
+
+@app.get("/stories")
+def story_feed(owner:UUID|None=None,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        with conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute("""SELECT s.id,s.user_id,u.username,s.kind,s.caption,s.audience,s.created_at,s.expires_at,
+             s.user_id=%s AS own, EXISTS(SELECT 1 FROM story_views v WHERE v.story_id=s.id AND v.viewer_id=%s) AS seen,
+             (SELECT r.reaction FROM story_reactions r WHERE r.story_id=s.id AND r.viewer_id=%s) AS reaction
+             FROM stories s JOIN users u ON u.id=s.user_id
+             WHERE s.expires_at>now() AND """+STORY_VISIBLE+
+             " AND (%s::uuid IS NULL OR s.user_id=%s::uuid) ORDER BY s.created_at DESC,s.id DESC LIMIT 100",
+             (uid,uid,uid,uid,uid,uid,uid,owner,owner)).fetchall()
+
+@app.post("/stories",status_code=201)
+async def publish_story(request:Request,kind:Literal["text","photo","video"],audience:Literal["chats","self"]="self",caption:str="",credentials=Depends(bearer)):
+    if len(caption)>500 or (kind=="text" and not caption.strip()): raise HTTPException(422,"Invalid caption")
+    token=credentials.credentials
+    def check():
+        with db() as conn:
+            uid=identify(conn,token)
+            if not allowed(("story-upload",str(uid)),15,3600): raise HTTPException(429,"Story upload limit")
+    await asyncio.to_thread(check)
+    buf=bytearray()
+    async for chunk in request.stream():
+        if len(buf)+len(chunk)>STORY_MAX: raise HTTPException(413,"Story too large")
+        buf.extend(chunk)
+    def persist():
+        media=None
+        if kind=="text":
+            if buf: raise HTTPException(422,"Unexpected media")
+        elif kind=="photo":
+            from PIL import Image
+            from io import BytesIO
+            try:
+                with Image.open(BytesIO(buf),formats=["JPEG","PNG","WEBP"]) as im:
+                    if im.width*im.height>12_000_000: raise ValueError()
+                    im.thumbnail((1600,1600))
+                    out=BytesIO()
+                    im.convert("RGB").save(out,format="JPEG",quality=85)
+                    media=out.getvalue()
+            except (ValueError,OSError,Image.DecompressionBombError):
+                raise HTTPException(422,"Invalid photo")
+        else:
+            if len(buf)<16 or buf[4:8]!=b"ftyp": raise HTTPException(422,"MP4 required")
+            media=bytes(buf)
+        with db() as conn:
+            uid=identify(conn,token)
+            lock_devices(conn,uid)
+            if conn.execute("SELECT count(*) FROM stories WHERE user_id=%s AND expires_at>now()",(uid,)).fetchone()[0]>=10:
+                raise HTTPException(409,"Maximum ten active stories")
+            return str(conn.execute("INSERT INTO stories(user_id,kind,caption,audience,media) VALUES (%s,%s,%s,%s,%s) RETURNING id",(uid,kind,caption.strip(),audience,media)).fetchone()[0])
+    return {"id":await asyncio.to_thread(persist)}
+
+@app.get("/stories/{story}/media")
+def story_media(story:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        _,kind=story_access(conn,uid,story)
+        row=conn.execute("SELECT media FROM stories WHERE id=%s AND expires_at>now()",(story,)).fetchone()
+        if not row or row[0] is None: raise HTTPException(404,"Media unavailable")
+        return Response(bytes(row[0]),media_type="image/jpeg" if kind=="photo" else "video/mp4")
+
+@app.post("/stories/{story}/view")
+def mark_story_view(story:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if uid!=owner:
+            conn.execute("INSERT INTO story_views(story_id,viewer_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",(story,uid))
+    return {"ok":True}
+
+@app.get("/stories/{story}/views")
+def story_viewers(story:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if owner!=uid: raise HTTPException(404,"Story unavailable")
+        with conn.cursor(row_factory=dict_row) as cur:
+            rows=cur.execute("""SELECT u.username,v.viewed_at,r.reaction FROM story_views v JOIN users u ON u.id=v.viewer_id
+              LEFT JOIN story_reactions r ON r.story_id=v.story_id AND r.viewer_id=v.viewer_id
+              WHERE v.story_id=%s ORDER BY v.viewed_at DESC LIMIT 200""",(story,)).fetchall()
+        count=conn.execute("SELECT count(*) FROM story_views WHERE story_id=%s",(story,)).fetchone()[0]
+        return {"count":count,"viewers":rows}
+
+class StoryReaction(BaseModel):
+    reaction: Literal["❤️","🔥","👍","😂","😍"]|None
+
+@app.put("/stories/{story}/reaction")
+def react_story(story:UUID,data:StoryReaction,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if owner==uid: raise HTTPException(403,"Cannot react to own story")
+        conn.execute("INSERT INTO story_views(story_id,viewer_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",(story,uid))
+        if data.reaction is None:
+            conn.execute("DELETE FROM story_reactions WHERE story_id=%s AND viewer_id=%s",(story,uid))
+        else:
+            conn.execute("INSERT INTO story_reactions(story_id,viewer_id,reaction) VALUES (%s,%s,%s) ON CONFLICT(story_id,viewer_id) DO UPDATE SET reaction=excluded.reaction",(story,uid,data.reaction))
+    return {"ok":True}
+
+@app.post("/stories/{story}/report",status_code=201)
+def report_story(story:UUID,data:ContactReport,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        owner,_=story_access(conn,uid,story)
+        if owner==uid: raise HTTPException(403,"Cannot report own story")
+        if not allowed(("story-report",str(uid)),5,3600): raise HTTPException(429,"Report limit")
+        conn.execute("INSERT INTO story_reports(story_id,reporter_id,owner_id,reason) VALUES (%s,%s,%s,%s) ON CONFLICT(story_id,reporter_id) DO NOTHING",(story,uid,owner,data.reason))
+    return {"ok":True}
+
+@app.delete("/stories/{story}")
+def delete_story(story:UUID,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        row=conn.execute("DELETE FROM stories WHERE id=%s AND user_id=%s RETURNING id",(story,uid)).fetchone()
+        if not row: raise HTTPException(404,"Story unavailable")
+    return {"ok":True}
