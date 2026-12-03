@@ -44,7 +44,14 @@ class MultiE2ee {
   return device=data;
  }
  Future<List<Map<String,dynamic>>> devices() async=>(await api('/e2ee/devices') as List).map((e)=>Map<String,dynamic>.from(e as Map)).toList();
- Future<String> deviceCode(Map<String,dynamic> d) async=>hashText(jsonEncode(['NEXCHAT/device/verify/v2',d['id'],d['encryption_key'],d['signing_key']]));
+ Future<String> deviceCode(Map<String,dynamic> d) async{
+  if(d['id']==device?['id']){
+   final ownEnc=await core.publicKey(await core.identity());
+   final ownSig=base64Encode((await (await signing()).extractPublicKey()).bytes);
+   if(d['encryption_key']!=ownEnc||d['signing_key']!=ownSig)throw StateError('Сервер вернул неверные ключи этого устройства');
+  }
+  return hashText(jsonEncode(['NEXCHAT/device/verify/v2',d['id'],d['encryption_key'],d['signing_key']]));
+ }
  Future<void> action(Map<String,dynamic> target,String action) async{
   final actor=device;
   if(actor==null||actor['state']!='active')throw StateError('Устройство не подтверждено');
