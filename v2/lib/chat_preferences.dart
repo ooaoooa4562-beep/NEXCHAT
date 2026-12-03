@@ -10,6 +10,8 @@ class ChatPrefs extends ChangeNotifier {
   static const store=SecureStore();
   double size=16,radius=16;
   int color=0,wall=0;
+  int? customAccent,customBackground,gradientEnd;
+  bool useGradient=false;
   bool three=false,saver=false;
   bool compact=false,bold=false,frameMetrics=false,diagnosticLogging=false,experimental=false;
   bool cameraCapture=false;
@@ -46,6 +48,10 @@ class ChatPrefs extends ChangeNotifier {
     radius=(m['radius'] as num? ??16).toDouble().clamp(0,24).toDouble();
     color=(m['color'] as int? ??0).clamp(0,colors.length-1).toInt();
     wall=(m['wall'] as int? ??0).clamp(0,backgrounds.length-1).toInt();
+    customAccent=m['customAccent'] is int?m['customAccent'] as int:null;
+    customBackground=m['customBackground'] is int?m['customBackground'] as int:null;
+    gradientEnd=m['gradientEnd'] is int?m['gradientEnd'] as int:null;
+    useGradient=m['useGradient']==true;
     three=m['three']==true;saver=m['saver']==true;
     compact=m['compact']==true;bold=m['bold']==true;frameMetrics=m['frameMetrics']==true;
     diagnosticLogging=m['diagnosticLogging']==true;experimental=m['experimental']==true;cameraCapture=m['cameraCapture']==true;
@@ -62,10 +68,11 @@ class ChatPrefs extends ChangeNotifier {
   }
   Future<void> save() async {
     notifyListeners();
-    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'three':three,'saver':saver,'compact':compact,'bold':bold,'frameMetrics':frameMetrics,'diagnosticLogging':diagnosticLogging,'experimental':experimental,'cameraCapture':cameraCapture,'autoReply':autoReply,'autoReplyText':autoReplyText,'doneBlue':doneBlue,'doneCircle':doneCircle,'newVoice':newVoice,'voiceNoise':voiceNoise,'videoResolution':videoResolution,'cameraResolution':cameraResolution,'videoFps':videoFps,'videoBitrate':videoBitrate,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
+    await store.write(key:key,value:jsonEncode({'size':size,'radius':radius,'color':color,'wall':wall,'customAccent':customAccent,'customBackground':customBackground,'gradientEnd':gradientEnd,'useGradient':useGradient,'three':three,'saver':saver,'compact':compact,'bold':bold,'frameMetrics':frameMetrics,'diagnosticLogging':diagnosticLogging,'experimental':experimental,'cameraCapture':cameraCapture,'autoReply':autoReply,'autoReplyText':autoReplyText,'doneBlue':doneBlue,'doneCircle':doneCircle,'newVoice':newVoice,'voiceNoise':voiceNoise,'videoResolution':videoResolution,'cameraResolution':cameraResolution,'videoFps':videoFps,'videoBitrate':videoBitrate,'swipe':swipe,'wallpaper':wallpaper,'folders':folders,'pinned':pinned.toList(),'archived':archived.toList()}));
   }
-  Color get accent=>Color(colors[color]);
-  BoxDecoration background()=>BoxDecoration(color:Color(backgrounds[wall]),image:wallpaper==null?null:DecorationImage(image:MemoryImage(base64Decode(wallpaper!)),fit:BoxFit.cover));
+  Color get accent=>Color(customAccent??colors[color]);
+  Gradient? get bubbleGradient=>useGradient&&gradientEnd!=null?LinearGradient(colors:[accent,Color(gradientEnd!)]):null;
+  BoxDecoration background()=>BoxDecoration(color:Color(customBackground??backgrounds[wall]),image:wallpaper==null?null:DecorationImage(image:MemoryImage(base64Decode(wallpaper!)),fit:BoxFit.cover));
   void applySwipe(String id){
     final set=swipe=='archive'?archived:pinned;
     if(!set.add(id))set.remove(id);
@@ -98,9 +105,9 @@ class _ChatPreferencesScreenState extends State<ChatPreferencesScreen>{
     const Text('Размер текста сообщений'),Slider(value:p.size,min:12,max:26,divisions:14,label:p.size.round().toString(),onChanged:(v)=>change(()=>p.size=v)),
     Container(decoration:p.background(),padding:const EdgeInsets.all(12),child:Column(children:[bubble('Доброе утро! 👋',false),bubble('Привет! 😎',true)])),
     ListTile(leading:const Icon(Icons.wallpaper),title:const Text('Изменить обои'),onTap:pick),
-    Wrap(spacing:10,children:[for(var i=0;i<ChatPrefs.backgrounds.length;i++)ChoiceChip(label:CircleAvatar(backgroundColor:Color(ChatPrefs.backgrounds[i])),selected:p.wall==i&&p.wallpaper==null,onSelected:(_)=>change((){p.wall=i;p.wallpaper=null;}))]),
+    Wrap(spacing:10,children:[for(var i=0;i<ChatPrefs.backgrounds.length;i++)ChoiceChip(label:CircleAvatar(backgroundColor:Color(ChatPrefs.backgrounds[i])),selected:p.wall==i&&p.wallpaper==null,onSelected:(_)=>change((){p.wall=i;p.wallpaper=null;p.customBackground=null;}))]),
     const SizedBox(height:16),const Text('Цветовая тема сообщений'),
-    Wrap(spacing:10,children:[for(var i=0;i<ChatPrefs.colors.length;i++)ChoiceChip(label:CircleAvatar(backgroundColor:Color(ChatPrefs.colors[i])),selected:p.color==i,onSelected:(_)=>change(()=>p.color=i))]),
+    Wrap(spacing:10,children:[for(var i=0;i<ChatPrefs.colors.length;i++)ChoiceChip(label:CircleAvatar(backgroundColor:Color(ChatPrefs.colors[i])),selected:p.color==i,onSelected:(_)=>change((){p.color=i;p.customAccent=null;p.useGradient=false;}))]),
     ListTile(leading:const Icon(Icons.brightness_6),title:const Text('Переключить дневную / ночную тему'),onTap:widget.toggleTheme),
     const Divider(),const Text('Углы блоков с сообщениями'),Slider(value:p.radius,min:0,max:24,divisions:24,label:p.radius.round().toString(),onChanged:(v)=>change(()=>p.radius=v)),
     SwitchListTile(title:const Text('Трёхстрочный список чатов'),value:p.three,onChanged:(v)=>change(()=>p.three=v)),
