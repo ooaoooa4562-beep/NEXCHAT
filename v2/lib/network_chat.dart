@@ -98,7 +98,8 @@ class _LiveChatState extends State<LiveChat>{
  final agreed=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
  title:const Text('Проверка устройств переписки'),
  content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
- Text('Активных устройств: ${roster.length}. Сравните полный код лично с собеседником и проверьте состав устройств. После добавления или отзыва устройства код изменится.'),
+ Text('Ваших устройств: ${roster.where((d)=>d['user_id']==widget.uid).length}. У собеседника: ${roster.where((d)=>d['user_id']!=widget.uid).length}. Проверьте количество и полный код лично с собеседником. После добавления или отзыва устройства код изменится.'),
+ for(final d in roster)FutureBuilder<String>(future:widget.multi.deviceCode(d),builder:(context,snapshot)=>ListTile(dense:true,title:Text(d['user_id']==widget.uid?'Ваше устройство':'Устройство собеседника'),subtitle:SelectableText(snapshot.data??'Проверка ключа…'))),
  const SizedBox(height:16),SelectableText(code,textAlign:TextAlign.center,style:const TextStyle(fontSize:19,fontFamily:'monospace')),
  const SizedBox(height:12),const Text('Не подтверждайте код, полученный в этой переписке.')
  ])),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Коды совпадают'))]));
