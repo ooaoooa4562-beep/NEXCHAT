@@ -67,6 +67,7 @@ class Register(BaseModel):
 class Login(BaseModel):
     email: EmailStr
     password: str = Field(max_length=128)
+    cloud_password: str = Field(default="",max_length=128)
 def session(conn, uid):
     token = secrets.token_urlsafe(48)
     conn.execute("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES (%s,%s,%s)",(digest(token),uid,datetime.now(timezone.utc)+timedelta(days=7)))
@@ -90,21 +91,25 @@ def login(data:Login):
     if not allowed(("account",digest(data.email.lower())), 10, 300):
         raise HTTPException(429,"Too many attempts")
     with db() as conn:
-        row=conn.execute("SELECT id,password_hash,email_verified FROM users WHERE email=%s",(data.email.lower(),)).fetchone()
+        row=conn.execute("SELECT id,password_hash,email_verified,cloud_password_hash FROM users WHERE email=%s FOR UPDATE",(data.email.lower(),)).fetchone()
         try:
             ph.verify(row[1] if row else DUMMY_HASH,data.password)
             if not row: raise HTTPException(401,"Invalid credentials")
         except VerificationError:
             raise HTTPException(401,"Invalid credentials")
         if not row[2]: raise HTTPException(403,"Verify email first")
+        if row[3]:
+            if not data.cloud_password: return {"cloud_password_required":True}
+            try: ph.verify(row[3],data.cloud_password)
+            except VerificationError: raise HTTPException(401,"Invalid credentials")
         return session(conn,row[0])
 @app.get("/auth/me")
 def me(credentials=Depends(bearer)):
     with db() as conn:
-        row=conn.execute("SELECT u.id,u.username,u.email FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=%s AND s.expires_at>now() AND u.email_verified",(digest(credentials.credentials),)).fetchone()
+        row=conn.execute("SELECT u.id,u.username,u.email,u.first_name,u.last_name,u.bio,u.avatar,u.cloud_password_hash IS NOT NULL FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=%s AND s.expires_at>now() AND u.email_verified",(digest(credentials.credentials),)).fetchone()
         if not row:
             raise HTTPException(401,"Invalid session")
-        return {"id":str(row[0]),"username":row[1],"email":row[2]}
+        return {"id":str(row[0]),"username":row[1],"email":row[2],"first_name":row[3],"last_name":row[4],"bio":row[5],"avatar":row[6],"cloud_password_enabled":row[7]}
 @app.post("/auth/logout")
 def logout(credentials=Depends(bearer)):
     with db() as conn:
@@ -146,7 +151,7 @@ def chats(credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         with conn.cursor(row_factory=dict_row) as cur:
-            return cur.execute("SELECT c.id,coalesce(c.title,u.username,'Chat') AS title FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
+            return cur.execute("SELECT c.id,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,u.avatar AS avatar,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
 def history(token,chat):
     with db() as conn:
         uid=identify(conn,token)
@@ -262,3 +267,56 @@ def validate_envelope(body):
         if len(base64.b64decode(data["n"],validate=True))!=12 or len(base64.b64decode(data["t"],validate=True))!=16 or not base64.b64decode(data["c"],validate=True): raise ValueError()
     except (ValueError,TypeError,KeyError):
         raise HTTPException(422,"Encrypted envelope required")
+
+class ProfileUpdate(BaseModel):
+    first_name: str = Field(max_length=64)
+    last_name: str = Field(max_length=64)
+    bio: str = Field(max_length=250)
+    username: str = Field(pattern=r"^[a-z0-9_]{3,32}$")
+    avatar: str | None = Field(default=None,max_length=48000)
+
+def normalize_avatar(value):
+    if value is None: return None
+    from PIL import Image
+    from io import BytesIO
+    try:
+        raw=base64.b64decode(value,validate=True)
+        with Image.open(BytesIO(raw),formats=["JPEG","PNG","WEBP"]) as img:
+            if img.width*img.height>4_000_000: raise ValueError()
+            img.thumbnail((192,192))
+            out=BytesIO()
+            img.convert("RGB").save(out,format="JPEG",quality=75)
+            return base64.b64encode(out.getvalue()).decode("ascii")
+    except (ValueError,OSError,Image.DecompressionBombError):
+        raise HTTPException(422,"Invalid avatar")
+
+@app.put("/profile/me")
+def update_profile(data:ProfileUpdate,credentials=Depends(bearer)):
+    try:
+        with db() as conn:
+            uid=identify(conn,credentials.credentials)
+            avatar=normalize_avatar(data.avatar)
+            conn.execute("UPDATE users SET first_name=%s,last_name=%s,bio=%s,username=%s,avatar=%s WHERE id=%s",(data.first_name.strip(),data.last_name.strip(),data.bio.strip(),data.username,avatar,uid))
+        return {"ok":True}
+    except UniqueViolation: raise HTTPException(409,"Username already taken")
+
+class CloudPasswordUpdate(BaseModel):
+    password: str = Field(min_length=1,max_length=128)
+    current_cloud: str = Field(default="",max_length=128)
+    new_cloud: str = Field(default="",max_length=128)
+@app.put("/auth/cloud-password")
+def update_cloud(data:CloudPasswordUpdate,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        if not allowed(("cloud",str(uid)),5,300): raise HTTPException(429,"Too many attempts")
+        row=conn.execute("SELECT password_hash,cloud_password_hash FROM users WHERE id=%s FOR UPDATE",(uid,)).fetchone()
+        identify(conn,credentials.credentials)
+        try:
+            ph.verify(row[0],data.password)
+            if row[1]: ph.verify(row[1],data.current_cloud)
+        except VerificationError: raise HTTPException(401,"Invalid credentials")
+        if data.new_cloud and (len(data.new_cloud)<12 or data.new_cloud==data.password):
+            raise HTTPException(422,"Use a distinct password of at least 12 characters")
+        conn.execute("UPDATE users SET cloud_password_hash=%s WHERE id=%s",(ph.hash(data.new_cloud) if data.new_cloud else None,uid))
+        conn.execute("DELETE FROM sessions WHERE user_id=%s AND token_hash<>%s",(uid,digest(credentials.credentials)))
+    return {"ok":True,"enabled":bool(data.new_cloud)}
