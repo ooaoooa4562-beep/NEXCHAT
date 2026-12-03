@@ -198,25 +198,22 @@ async def realtime(ws:WebSocket,chat:UUID):
     except WebSocketDisconnect:
         pass
 
-import base64, json, smtplib, ssl
-from email.message import EmailMessage
+import base64, json
 
 def issue_verification(conn, uid, email):
-    required=("SMTP_HOST","SMTP_USER","SMTP_PASSWORD","SMTP_FROM")
+    from urllib.request import Request as UrlRequest, urlopen
+    from urllib.error import URLError
+    required=("BREVO_API_KEY","BREVO_FROM_EMAIL")
     if not all(os.environ.get(k) for k in required):
         raise HTTPException(503,"Email service not configured")
     token=secrets.token_urlsafe(32)
     conn.execute("INSERT INTO email_verifications(user_id,token_hash,expires_at) VALUES (%s,%s,now()+interval '30 minutes') ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at",(uid,digest(token)))
-    msg=EmailMessage()
-    msg["From"]=os.environ["SMTP_FROM"]
-    msg["To"]=email
-    msg["Subject"]="NEXCHAT email verification"
-    msg.set_content("Your verification code (valid 30 minutes): "+token)
+    payload={"sender":{"name":"NEXCHAT","email":os.environ["BREVO_FROM_EMAIL"]},"to":[{"email":str(email)}],"subject":"NEXCHAT email verification","textContent":"Your verification code (valid 30 minutes): "+token}
+    request=UrlRequest("https://api.brevo.com/v3/smtp/email",data=json.dumps(payload).encode(),headers={"api-key":os.environ["BREVO_API_KEY"],"Content-Type":"application/json","Accept":"application/json"},method="POST")
     try:
-        with smtplib.SMTP_SSL(os.environ["SMTP_HOST"],int(os.environ.get("SMTP_PORT","465")),context=ssl.create_default_context(),timeout=15) as smtp:
-            smtp.login(os.environ["SMTP_USER"],os.environ["SMTP_PASSWORD"])
-            smtp.send_message(msg)
-    except (OSError,smtplib.SMTPException):
+        with urlopen(request,timeout=15) as response:
+            if response.status != 201: raise HTTPException(503,"Email delivery unavailable")
+    except (URLError,OSError):
         raise HTTPException(503,"Email delivery unavailable")
 class Verify(BaseModel):
     token: str = Field(min_length=43,max_length=43)
