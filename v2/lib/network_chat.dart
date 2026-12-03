@@ -7,6 +7,8 @@ import 'account_settings.dart';
 import 'chat_preferences.dart';
 import 'conversation_tools.dart';
 import 'attachments.dart';
+import 'contact_profile.dart';
+import 'profile_music.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'dart:convert';
@@ -199,6 +201,20 @@ class _LiveChatState extends State<LiveChat>{
  }
  return clear;
  }
+ Future<void> openContact() async {
+   await Navigator.push(context,MaterialPageRoute(builder:(_)=>ContactProfile(
+     api:ProfileApi(base,widget.token),chat:chatId,download:download,
+     verify:safetyCode==null?null:verify,
+     page:(before)async{
+       final roster=verifiedRoster;
+       if(roster==null||disposed)throw StateError('Подтвердите ключи переписки');
+       final uri=Uri.parse('$base$path/messages').replace(queryParameters:{if(before!=null)'before':before});
+       final r=await http.get(uri,headers:headers).timeout(const Duration(seconds:30));
+       if(r.statusCode!=200||disposed||verifiedRoster!=roster)throw StateError('История недоступна');
+       return decodePage(jsonDecode(r.body) as List,roster);
+     }
+   )));
+ }
  Future<void> openHistory(HistoryView view) async {
    final roster=verifiedRoster;
    if(roster==null)return;
@@ -312,7 +328,7 @@ class _LiveChatState extends State<LiveChat>{
  }
  @override void dispose(){disposed=true;transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
  @override Widget build(BuildContext context){
- final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString()),Text(verifiedRoster==null?'Ключи не подтверждены':connected?'E2EE · ключ подтверждён':'E2EE · подключение…',style:const TextStyle(fontSize:12))]),actions:[if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
+ final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:InkWell(onTap:openContact,child:Row(children:[CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),const SizedBox(width:10),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),Text(verifiedRoster==null?'Ключи не подтверждены':connected?'E2EE · ключ подтверждён':'E2EE · подключение…',style:const TextStyle(fontSize:12))]))])),actions:[if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
  PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
  PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
  PopupMenuItem(value:HistoryView.pinned,child:Text('Закреплённые сообщения'))]),if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock))]);
