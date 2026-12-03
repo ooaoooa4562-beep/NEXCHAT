@@ -11,6 +11,7 @@ import 'contact_profile.dart';
 import 'profile_music.dart';
 import 'message_capture.dart';
 import 'premium.dart';
+import 'play_billing.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
@@ -28,6 +29,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  List<dynamic> chats=[]; Map<String,dynamic>? selected; String? error; Timer? timer;
  bool loading=false, telegram=false;
  late final ChatPrefs prefs;
+ late final PlayBilling billing;
  late final NexE2ee e2ee;
  late final MultiE2ee multi;
  Future<void> registerDevice() async {await multi.register('NEXCHAT / ${Platform.operatingSystem}');}
@@ -35,8 +37,8 @@ class _NetworkHomeState extends State<NetworkHome>{
  String folder='Все чаты';
  void preferenceChanged(){if(!mounted)return;timer?.cancel();timer=Timer.periodic(Duration(seconds:prefs.saver?30:10),(_)=>refresh());setState((){});}
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
- @override void initState(){super.initState();e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});refresh();preferenceChanged();}
- @override void dispose(){timer?.cancel();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
+ @override void initState(){super.initState();e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());billing=PlayBilling(prefs,base,widget.token);unawaited(billing.start());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});refresh();preferenceChanged();}
+ @override void dispose(){timer?.cancel();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
  Future<void> refresh() async {
  if(loading)return;loading=true;
  try{final r=await http.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted)setState((){chats=jsonDecode(r.body) as List;error=null;prefs.recordDiagnostic('chats.ok');});if(mounted){try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
@@ -50,7 +52,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  void open(Map<String,dynamic> chat){if(MediaQuery.sizeOf(context).width>=720){setState(()=>selected=chat);}else{Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString())));}}
  Future<void> debugReload() async {while(loading){await Future<void>.delayed(const Duration(milliseconds:100));if(!mounted)return;}await refresh();if(error!=null)throw StateError('Refresh failed');}
  Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];selected=null;});await debugReload();}
- Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add)));if(updated!=null&&mounted)setState(()=>widget.profile.addAll(updated));}
+ Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add)));if(updated!=null&&mounted)setState(()=>widget.profile.addAll(updated));}
  Widget list(){
  final tabs=['Все чаты',...prefs.folders.keys,'Архив'];
  if(!tabs.contains(folder))folder='Все чаты';
