@@ -12,7 +12,7 @@ class DoneAction extends StatelessWidget {
     final foreground=Theme.of(context).brightness==Brightness.dark?Colors.white:Colors.black87;
     final color=blue?const Color(0xff2296df):Colors.transparent;
     final style=ButtonStyle(backgroundColor:WidgetStatePropertyAll(color),foregroundColor:WidgetStatePropertyAll(blue?Colors.white:foreground),shape:WidgetStatePropertyAll(circle?const CircleBorder():RoundedRectangleBorder(borderRadius:BorderRadius.circular(20))));
-    return Padding(padding:const EdgeInsets.only(right:8),child:Opacity(opacity:action==null?.45:1,child:circle?IconButton(style:style,tooltip:'Готово',onPressed:action,icon:const Icon(Icons.check)):TextButton(style:style,onPressed:action,child:const Text('Готово'))));
+    return Padding(padding:const EdgeInsets.only(right:8),child:Opacity(opacity:action==null ? 0.45 : 1.0,child:circle?IconButton(style:style,tooltip:'Готово',onPressed:action,icon:const Icon(Icons.check)):TextButton(style:style,onPressed:action,child:const Text('Готово'))));
   }
 }
 
