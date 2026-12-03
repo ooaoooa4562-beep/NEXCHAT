@@ -373,6 +373,7 @@ def download_attachment(chat: UUID, message_id: UUID, credentials=Depends(bearer
             SELECT a.ciphertext FROM message_attachments a JOIN messages m ON m.id=a.message_id
             LEFT JOIN message_preferences p ON p.message_id=m.id AND p.user_id=%s
             WHERE m.chat_id=%s AND m.id=%s AND m.removed_at IS NULL AND NOT coalesce(p.hidden,false)
+              AND (m.expires_at IS NULL OR m.expires_at>now())
         """, (uid, chat, message_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Attachment unavailable")
