@@ -1,4 +1,5 @@
 from typing import Literal
+import play_billing
 import os, hashlib, secrets, re, asyncio, logging
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,10 @@ async def session_maintenance():
             await asyncio.to_thread(purge_expired_messages)
         except psycopg.Error:
             logging.getLogger("nexchat").warning("Expired session cleanup deferred")
+        try:
+            await asyncio.to_thread(refresh_play_subscriptions)
+        except Exception:
+            logging.getLogger('nexchat').warning('Subscription refresh deferred')
         await asyncio.sleep(300)
 
 
@@ -851,14 +856,15 @@ def set_auto_delete(chat:UUID,data:AutoDelete,credentials=Depends(bearer)):
 
 # Paid entitlements are issued by a trusted billing integration, never the client.
 def premium_active(conn,uid):
-    return bool(conn.execute("SELECT premium_until>now() FROM users WHERE id=%s",(uid,)).fetchone()[0])
+    return bool(conn.execute("""SELECT premium_until>now() AND (NOT EXISTS(SELECT 1 FROM google_play_subscriptions WHERE user_id=%s) OR EXISTS(SELECT 1 FROM google_play_subscriptions WHERE user_id=%s AND active AND expires_at>now() AND checked_at>now()-interval '24 hours')) FROM users WHERE id=%s""",(uid,uid,uid)).fetchone()[0])
 
 @app.get("/premium")
 def premium_status(credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         row=conn.execute("SELECT premium_until,coalesce(premium_until>now(),false) FROM users WHERE id=%s",(uid,)).fetchone()
-        return {"active":row[1],"until":row[0],"price_usd_cents":99,"period":"month","billing_available":False,"text_bytes":5600 if row[1] else 2800}
+        active=premium_active(conn,uid)
+        return {"active":active,"until":row[0] if active else None,"price_usd_cents":99,"period":"month","billing_available":play_billing.configured(),"text_bytes":5600 if active else 2800,"product_id":play_billing.PRODUCT,"account_id":play_billing.account_id(uid)}
 
 class AutoReplyClaim(BaseModel):
     message_id: UUID
@@ -879,3 +885,39 @@ def claim_auto_reply(chat:UUID,data:AutoReplyClaim,credentials=Depends(bearer)):
              ON CONFLICT(user_id,chat_id) DO UPDATE SET last_reply_at=now()
              WHERE premium_auto_reply.last_reply_at<now()-interval '24 hours' RETURNING user_id""",(uid,chat)).fetchone()
         return {"claimed":bool(row)}
+
+
+class PlayPurchase(BaseModel):
+    purchase_token: str = Field(min_length=10,max_length=4096,pattern=r"^[A-Za-z0-9_:.~-]+$")
+
+@app.post("/premium/google-play/verify")
+def verify_play_purchase(data:PlayPurchase,credentials=Depends(bearer)):
+    with db() as conn:
+        uid=identify(conn,credentials.credentials)
+        if not allowed(("play-verify",str(uid)),10,60): raise HTTPException(429,"Too many attempts")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,71))",(str(uid),))
+        active,expiry=play_billing.verify(data.purchase_token,uid)
+        play_billing.store_verified(conn,uid,data.purchase_token,active,expiry)
+    return {"verified":True,"active":active}
+
+def refresh_play_subscriptions():
+    if not play_billing.configured(): return
+    with db() as conn:
+        rows=conn.execute("""SELECT token_hash,user_id FROM google_play_subscriptions
+            WHERE checked_at<now()-interval '30 minutes' AND (active OR expires_at>now()-interval '7 days')
+            ORDER BY checked_at LIMIT 20""").fetchall()
+    for key,uid in rows:
+        try:
+            with db() as conn:
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,71))",(str(uid),))
+                row=conn.execute("SELECT token_cipher FROM google_play_subscriptions WHERE token_hash=%s AND checked_at<now()-interval '30 minutes'",(key,)).fetchone()
+                if not row: continue
+                token=play_billing.cipher().decrypt(bytes(row[0])).decode()
+                try:
+                    active,expiry=play_billing.verify(token,uid)
+                except HTTPException as e:
+                    if e.status_code not in (403,404,422): continue
+                    active,expiry=False,None
+                play_billing.store_verified(conn,uid,token,active,expiry)
+        except Exception:
+            logging.getLogger("nexchat").warning("Subscription refresh failed")
