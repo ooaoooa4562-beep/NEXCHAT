@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'profile_music.dart';
 import 'attachments.dart';
+import 'stories.dart';
 
 class ContactProfile extends StatefulWidget {
  final ProfileApi api;
@@ -129,7 +130,7 @@ class _ContactProfileState extends State<ContactProfile>{
    ])),
    const SizedBox(height:16),
    SingleChildScrollView(scrollDirection:Axis.horizontal,child:Row(children:[for(var i=0;i<tabs.length;i++)Padding(padding:const EdgeInsets.only(right:6),child:ChoiceChip(label:Text(tabs[i]),selected:tab==i,onSelected:(_)=>chooseTab(i)))])),
-   if(tab==0)const Padding(padding:EdgeInsets.all(20),child:Text('Публикации пока не поддерживаются')),
+   if(tab==0)StoryStrip(key:ValueKey(p['id']),api:StoriesApi(widget.api),owner:p['id'].toString(),composer:false),
    for(final m in rows.where(match))ListTile(leading:Icon(m['file']!=null?Icons.insert_drive_file:Icons.message_outlined),title:Text(m['body'].toString(),maxLines:2,overflow:TextOverflow.ellipsis),onTap:m['file']!=null?()=>widget.download(m):null),
    if(tab!=0&&rows.where(match).isEmpty&&!historyBusy)const Padding(padding:EdgeInsets.all(16),child:Text('Нет элементов на загруженных страницах')),
    if(tab!=0&&more&&!historyBusy)TextButton(onPressed:loadHistory,child:const Text('Загрузить ещё')),
