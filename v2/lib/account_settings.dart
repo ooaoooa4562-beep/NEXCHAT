@@ -15,6 +15,7 @@ import 'stories.dart';
 import 'social_extras.dart';
 import 'nex_extras.dart';
 import 'profile_tools.dart';
+import 'personal_channel.dart';
 
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
@@ -113,6 +114,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     ListTile(leading:const Icon(Icons.cake_outlined),title:const Text('День рождения'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>BirthdayScreen(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.history),title:const Text('История входов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>LoginEventsScreen(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.archive_outlined),title:const Text('Архив историй'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>Scaffold(appBar:AppBar(title:const Text('Архив историй')),body:StoryStrip(api:StoriesApi(ProfileApi(widget.base,widget.token)),owner:profile['id'].toString(),composer:false,mode:'archive'))))),
+    ListTile(leading:const Icon(Icons.campaign_outlined),title:const Text('Мой личный канал'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PersonalChannelScreen(api:ProfileApi(widget.base,widget.token),owner:profile['id'].toString())))),
     Text('Мои истории',style:Theme.of(context).textTheme.titleLarge),
     StoryStrip(api:StoriesApi(ProfileApi(widget.base,widget.token)),owner:profile['id'].toString()),
     ListTile(leading:const Icon(Icons.workspace_premium,color:Color(0xff9673ee)),title:const Text('NEXUS Premium'),subtitle:Text(widget.prefs.premium?'Активна':r'$0.99 / месяц'),onTap:()async{await Navigator.push(context,MaterialPageRoute(builder:(_)=>PremiumScreen(billing:widget.billing,prefs:widget.prefs,base:widget.base,token:widget.token)));if(mounted)setState((){});}),
