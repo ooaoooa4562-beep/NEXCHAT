@@ -121,7 +121,8 @@ def health():
         conn.execute("SELECT 1").fetchone()
     return {"status":"ok","database":"connected",
             "revision":os.environ.get("RENDER_GIT_COMMIT"),
-            "resend_configured":bool(os.environ.get("RESEND_API_KEY"))}
+            "resend_configured":bool(os.environ.get("RESEND_API_KEY")),
+            "mail_provider":os.environ.get("MAIL_PROVIDER","resend")}
 @app.post("/auth/register",status_code=201)
 def register(data:Register):
     try:
@@ -396,11 +397,15 @@ import base64, json
 def issue_verification(conn, uid, email):
     from urllib.request import Request as UrlRequest, urlopen
     from urllib.error import URLError
-    required=("RESEND_API_KEY",)
-    if not all(os.environ.get(k) for k in required):
+    use_google = os.environ.get("MAIL_PROVIDER") == "google"
+    if not use_google and not os.environ.get("RESEND_API_KEY"):
         raise HTTPException(503,"Email service not configured")
     token=secrets.token_urlsafe(32)
     conn.execute("INSERT INTO email_verifications(user_id,token_hash,expires_at) VALUES (%s,%s,now()+interval '30 minutes') ON CONFLICT(user_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at",(uid,digest(token)))
+    if use_google:
+        import mail_bridge
+        mail_bridge.send(email, token)
+        return
     payload={"from":os.environ.get("RESEND_FROM_EMAIL","NEXCHAT <onboarding@resend.dev>"),"to":[str(email)],"subject":"NEXCHAT email verification","text":"Your verification code (valid 30 minutes): "+token}
     request=UrlRequest("https://api.resend.com/emails",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+os.environ["RESEND_API_KEY"],"User-Agent":"NEXCHAT/2.0","Content-Type":"application/json","Accept":"application/json"},method="POST")
     try:
