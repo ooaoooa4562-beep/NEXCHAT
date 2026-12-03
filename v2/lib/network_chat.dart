@@ -422,7 +422,7 @@ class _LiveChatState extends State<LiveChat>{
  finally{if(mounted&&!disposed)setState(()=>sending=false);}
  }
  @override void dispose(){disposed=true;widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
- Widget messageBubble(Map m,ChatLook look){
+ Widget messageBubble(Map<String,dynamic> m,ChatLook look){
   final own=m['sender_id']==widget.uid,prefs=widget.prefs;
   final textColor=look.textColor(own,prefs.accent,prefs.bubbleGradient);
   final time=DateTime.tryParse(m['created_at']?.toString()??'')?.toLocal();
