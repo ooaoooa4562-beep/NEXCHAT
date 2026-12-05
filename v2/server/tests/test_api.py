@@ -764,3 +764,48 @@ def test_history_access_keeps_status_codes_and_revocation(api):
         conn.execute("UPDATE sessions SET expires_at=now()-interval '1 second' WHERE token_hash=%s",
                      (main.digest(bt),))
     assert api.get(path, headers=auth(bt)).status_code == 401
+
+
+def test_standalone_ai_chat_allowlist_and_consent(api, monkeypatch):
+    _, token = account("ai_user")
+    headers = auth(token)
+    path = "/nex-ai/chat"
+    monkeypatch.delenv("NEX_AI_FREE_ENABLED", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    assert api.get(path+"/models").status_code in (401, 403)
+    models = api.get(path+"/models", headers=headers).json()
+    assert models["configured"] is False
+    assert [m["id"] for m in models["models"]] == ["fast", "smart", "qwen"]
+    payload = {"model": "fast", "consent": True, "messages": [{"role": "user", "content": "hello"}]}
+    assert api.post(path, headers=headers, json=payload).status_code == 503
+    monkeypatch.setenv("NEX_AI_FREE_ENABLED", "1")
+    monkeypatch.setenv("GROQ_API_KEY", "mock-test-key")
+    calls = []
+    class Answer:
+        status_code = 200
+        def json(self):
+            return {"choices": [{"message": {"content": "Test answer"}}]}
+    def post(url, **kwargs):
+        calls.append((url, kwargs))
+        return Answer()
+    monkeypatch.setattr("requests.post", post)
+    assert api.post(path, headers=headers, json={**payload, "consent": False}).status_code == 422
+    assert api.post(path, headers=headers, json={**payload, "model":"paid-model"}).status_code == 422
+    assert api.post(path, headers=headers, json={**payload, "messages":[{"role":"system","content":"hidden"}]}).status_code == 422
+    assert api.post(path, headers=headers, json={**payload, "messages":[{"role":"assistant","content":"bad"}]}).status_code == 422
+    assert not calls
+    for alias, (model_id, name) in main.NEX_AI_CHAT_MODELS.items():
+        r = api.post(path, headers=headers, json={**payload, "model":alias})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"text":"Test answer", "model":alias, "name":name}
+        url, options = calls[-1]
+        assert url == "https://api.groq.com/openai/v1/chat/completions"
+        assert options["allow_redirects"] is False
+        assert options["json"]["model"] == model_id
+        assert options["json"]["messages"][1:] == payload["messages"]
+        assert options["json"]["stream"] is False
+    # A provider quota error must not invoke a different (potentially paid) model.
+    class Limited:
+        status_code = 429
+    monkeypatch.setattr("requests.post", lambda *a, **kw: Limited())
+    assert api.post(path, headers=headers, json=payload).status_code == 429
