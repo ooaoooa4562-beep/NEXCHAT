@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import psycopg
 from psycopg.errors import UniqueViolation
+from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
@@ -33,7 +34,7 @@ async def session_maintenance():
             await asyncio.to_thread(purge_expired_messages)
             await asyncio.to_thread(purge_expired_stories)
             with live_lock: prune_live()
-        except psycopg.Error:
+        except (psycopg.Error, PoolTimeout, TooManyRequests):
             logging.getLogger("nexchat").warning("Expired session cleanup deferred")
         try:
             await asyncio.to_thread(refresh_play_subscriptions)
@@ -51,6 +52,7 @@ async def lifespan(app):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        await asyncio.to_thread(close_db_pool)
 
 
 app = FastAPI(lifespan=lifespan, title="NEXCHAT API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -89,7 +91,7 @@ async def protect(request: Request, call_next):
         request._body = b"".join(chunks)
     try:
         response = await call_next(request)
-    except (psycopg.OperationalError, psycopg.InterfaceError):
+    except (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout, TooManyRequests):
         logging.getLogger("nexchat").warning("Database temporarily unavailable")
         response = JSONResponse({"detail":"Database temporarily unavailable"},status_code=503,headers={"Retry-After":"15"})
     response.headers["Cache-Control"] = "no-store"
@@ -100,8 +102,39 @@ async def protect(request: Request, call_next):
 ph = PasswordHasher()
 DUMMY_HASH = ph.hash(secrets.token_urlsafe(32))
 bearer = HTTPBearer()
+# A small, process-local pool avoids repeated TCP/TLS handshakes to Neon.
+# No connection is held across a WebSocket wait. The context manager preserves
+# the commit/rollback behavior of the former psycopg.connect() context.
+_db_pool = None
+_db_pool_lock = Lock()
+
+
+def make_db_pool(dsn, *, max_size=4, options=None):
+    kwargs = {"connect_timeout": 10, "prepare_threshold": None}
+    if options is not None:
+        kwargs["options"] = options
+    return ConnectionPool(
+        conninfo=dsn, kwargs=kwargs, min_size=0, max_size=max_size,
+        timeout=12, max_waiting=32, max_idle=60, max_lifetime=1800,
+        num_workers=2, open=True, name="nexchat-db",
+    )
+
+
 def db():
-    return psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=10)
+    global _db_pool
+    with _db_pool_lock:
+        if _db_pool is None:
+            _db_pool = make_db_pool(os.environ["DATABASE_URL"])
+        pool = _db_pool
+    return pool.connection()
+
+
+def close_db_pool():
+    global _db_pool
+    with _db_pool_lock:
+        pool, _db_pool = _db_pool, None
+    if pool is not None:
+        pool.close()
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 class Register(BaseModel):
@@ -472,6 +505,8 @@ async def realtime(ws:WebSocket,chat:UUID):
             finally:
                 reader.cancel()
                 await asyncio.gather(reader,return_exceptions=True)
+    except (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout, TooManyRequests):
+        await ws.close(code=1013)
     except (HTTPException, asyncio.TimeoutError, ValueError):
         await ws.close(code=1008)
     except (WebSocketDisconnect,asyncio.CancelledError):
