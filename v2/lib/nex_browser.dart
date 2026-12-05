@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 import 'dart:convert';
 import 'package:path_provider/path_provider.dart';
 import 'secure_store.dart';
@@ -137,7 +138,7 @@ class _NexBrowserState extends State<NexBrowser>{
         environment=await WebViewEnvironment.create(settings:WebViewEnvironmentSettings(userDataFolder:folder.path));
       }
       await history.load();
-      if(!mounted){await environment?.dispose();return;}
+      if(!mounted){await releaseEnvironment();return;}
       add(initial);setState(()=>ready=true);
     }catch(e){if(mounted)setState(()=>error=e is UnsupportedError?e.message:'Не удалось открыть встроенный браузер');}
   }
@@ -221,9 +222,15 @@ class _NexBrowserState extends State<NexBrowser>{
     }
     if(mounted)setState(()=>fullscreen=value);
   }
+  Future<void> releaseEnvironment() async {
+    final env=environment;
+    environment=null;
+    try { await env?.dispose(); }
+    on MissingPluginException { /* The native engine already released its channels. */ }
+  }
   @override void dispose(){
     if(fullscreen){if(Platform.isWindows){windowManager.setFullScreen(false);}else if(Platform.isAndroid||Platform.isIOS){SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);}}
-    address.dispose();environment?.dispose();super.dispose();
+    address.dispose();unawaited(releaseEnvironment());super.dispose();
   }
   @override Widget build(BuildContext context)=>Scaffold(
     appBar:fullscreen?null:AppBar(title:const Text('NEX Browser'),actions:[

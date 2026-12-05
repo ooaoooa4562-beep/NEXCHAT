@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -48,8 +49,8 @@ void main(){
    await tap(find.byIcon(Icons.logout));
    await waitFor(find.text('Войти'));
   }
-  Future<String> verify()async{
-   await tap(find.text('Сравнить код безопасности'));
+  Future<String> verify({bool secret=false})async{
+   await tap(secret?find.text('Сравнить код безопасности'):find.byTooltip('Код безопасности'));
    await waitFor(find.text('Коды совпадают'));
    final codes=tester.widgetList<SelectableText>(find.byType(SelectableText)).map((w)=>w.data??'').where((v)=>RegExp(r'^[a-f0-9]{64}$').hasMatch(v)).toList();
    expect(codes,isNotEmpty);
@@ -63,11 +64,16 @@ void main(){
    await tester.enterText(find.byType(TextField).last,value);
    await tap(find.byIcon(Icons.send));
    await waitFor(find.text(value));
+   await waitFor(find.text('Отправлено'));
   }
   Future<void> back()async{
    await tap(find.byTooltip('Back').evaluate().isNotEmpty?find.byTooltip('Back'):find.byType(BackButton));
    await waitFor(find.text('Все чаты'));
   }
+  final frameMicros=<int>[];
+  void frames(List<FrameTiming> batch){frameMicros.addAll(batch.map((f)=>f.totalSpan.inMicroseconds));}
+  SchedulerBinding.instance.addTimingsCallback(frames);
+  addTearDown(()=>SchedulerBinding.instance.removeTimingsCallback(frames));
   app.main();await tester.pump();
   await login('qa_bob');
   final saved=await const SecureStore().read(key:'nexchat.auth.session.v1');
@@ -84,14 +90,14 @@ void main(){
   await waitFor(find.byType(TextField));
   await tester.enterText(find.byType(TextField).last,'qa_bob');
   await tap(find.text('Открыть'));
-  final a=await verify();
   await send('QA encrypted hello from Alice');
+  final a=await verify();
   await back();await logout();
   await login('qa_bob');
   await tap(find.text('qa_alice'));
+  await waitFor(find.text('QA encrypted hello from Alice'));
   final b=await verify();
   expect(a,b,reason:'Both accounts must see identical roster fingerprint');
-  await waitFor(find.text('QA encrypted hello from Alice'));
   await send('QA encrypted reply from Bob');
   await back();await logout();
   await login('qa_alice');
@@ -104,12 +110,27 @@ void main(){
   await tester.runAsync(()=>Future<void>.delayed(const Duration(seconds:3)));
   await tester.pump();
   await back();
+  await tap(find.byType(FloatingActionButton));
+  await waitFor(find.byType(TextField));
+  await tester.enterText(find.byType(TextField).last,'qa_bob');
+  await tap(find.text('Секретный чат'));
+  await tap(find.text('Открыть'));
+  await waitFor(find.text('Сравнить код безопасности'));
+  expect(tester.widget<IconButton>(find.widgetWithIcon(IconButton,Icons.send)).onPressed,isNull);
+  final privateCode=await verify(secret:true);
+  expect(privateCode,isNot(equals(a)));
+  await send('QA encrypted secret from Alice');
+  await back();
   await tap(find.byIcon(Icons.settings));
   await waitFor(find.text('Настройки NEXCHAT'));
   await tester.scrollUntilVisible(find.byKey(const ValueKey('nexchat-version-footer')),400,scrollable:find.byType(Scrollable).first);
   final footer=find.byKey(const ValueKey('nexchat-version-footer'));
   await tester.tap(footer);await tester.pump(const Duration(milliseconds:60));await tester.tap(footer);
   await waitFor(find.text('Меню отладки'));
+  if(frameMicros.isNotEmpty){
+    frameMicros.sort();final p95=frameMicros[((frameMicros.length-1)*.95).round()];
+    print('QA overall debug UI frames count=${frameMicros.length} p95_us=$p95 over_16_7ms=${frameMicros.where((t)=>t>16667).length}');
+  }
   print('QA: real two-account UI exchange, shared fingerprint, persisted history, saved message action and debug navigation completed');
  },timeout:const Timeout(Duration(minutes:10)));
 }

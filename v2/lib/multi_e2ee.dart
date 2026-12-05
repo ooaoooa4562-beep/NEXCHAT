@@ -5,6 +5,12 @@ import 'secure_store.dart';
 import 'package:http/http.dart' as http;
 import 'e2ee.dart';
 
+class DeviceAccessException implements Exception {
+  const DeviceAccessException(this.status);
+  final int status;
+  @override String toString()=>'Ошибка доступа к устройству (HTTP $status)';
+}
+
 class MultiE2ee {
  final NexE2ee core;
  final String base,token;
@@ -31,7 +37,7 @@ class MultiE2ee {
   if(uri.scheme!='https')throw StateError('HTTPS required');
   final h={'Authorization':'Bearer $token','Content-Type':'application/json'};
   final r=await (method=='PUT'?http.put(uri,headers:h,body:jsonEncode(body)):method=='POST'?http.post(uri,headers:h,body:jsonEncode(body)):http.get(uri,headers:h)).timeout(const Duration(seconds:30));
-  if(r.statusCode!=200)throw StateError('Ошибка устройства или сервера: ${r.statusCode}');
+  if(r.statusCode!=200)throw DeviceAccessException(r.statusCode);
   return jsonDecode(r.body);
  }
  Future<Map<String,dynamic>>? _registering;
@@ -67,6 +73,24 @@ class MultiE2ee {
   for(final d in rows){for(final k in ['encryption_key','signing_key']){final v=d[k] as String;if(base64Decode(v).length!=32||base64Encode(base64Decode(v))!=v)throw StateError('Некорректный ключ');}}
   return rows..sort((a,b)=>(a['id'] as String).compareTo(b['id'] as String));
  }
+ // Pin the first authenticated roster only for ordinary chats. A stored pin
+ // always wins, including pins written by versions that required comparison.
+ final _negotiating = <String,Future<bool>>{};
+ Future<bool> establish(String chat,List<Map<String,dynamic>> rows,{required bool secret}) async {
+   final previous=_negotiating[chat];
+   if(previous!=null)await previous;
+   final operation=_establish(chat,rows,secret);
+   _negotiating[chat]=operation;
+   try{return await operation;}finally{if(identical(_negotiating[chat],operation))_negotiating.remove(chat);}
+ }
+ Future<bool> _establish(String chat,List<Map<String,dynamic>> rows,bool secret) async {
+   final pinned=await storage.read(key:pinKey(chat));
+   final code=await fingerprint(chat,rows);
+   if(pinned!=null)return pinned==code;
+   if(secret || (await remembered(chat)).isNotEmpty)return false;
+   await trust(chat,rows);
+   return true;
+ }
  Future<String> fingerprint(String chat,List<Map<String,dynamic>> rows)=>hashText(jsonEncode(['NEXCHAT/roster/v2',chat,for(final d in rows)[d['id'],d['user_id'],d['encryption_key'],d['signing_key']]]));
  String pinKey(String chat)=>'nexchat.roster.v2.$uid.$chat';
  Future<bool> trusted(String chat,List<Map<String,dynamic>> rows) async=>await storage.read(key:pinKey(chat))==await fingerprint(chat,rows);
@@ -93,9 +117,9 @@ class MultiE2ee {
   return '${h.substring(0,8)}-${h.substring(8,12)}-${h.substring(12,16)}-${h.substring(16,20)}-${h.substring(20)}';
  }
  String scope(String chat,String id,String sender,String recipient)=>jsonEncode(['NEXCHAT/device-box/v2',chat,id,sender,recipient]);
- Future<String> encrypt(String text,String chat,List<Map<String,dynamic>> rows) async{
+ Future<String> encrypt(String text,String chat,List<Map<String,dynamic>> rows,{String? messageId}) async{
   if(!await trusted(chat,rows))throw StateError('Состав устройств не подтверждён');
-  final id=newId(),sender=device!['id'] as String;
+  final id=messageId??newId(),sender=device!['id'] as String;
   final pair=await core.identity();
   final boxes=<String,String>{};
   for(final d in rows){

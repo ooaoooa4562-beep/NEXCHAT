@@ -182,6 +182,7 @@ def logout(credentials=Depends(bearer)):
         conn.execute("DELETE FROM sessions WHERE token_hash=%s",(digest(credentials.credentials),))
     return {"ok":True}
 
+import chat_events
 from fastapi import WebSocket, WebSocketDisconnect
 from uuid import UUID
 from psycopg.rows import dict_row
@@ -194,8 +195,10 @@ def member(conn, uid, chat):
     if not conn.execute("SELECT 1 FROM chat_members WHERE chat_id=%s AND user_id=%s",(chat,uid)).fetchone():
         raise HTTPException(404,"Chat not found")
 class Direct(BaseModel):
+    secret: bool = False
     username: str = Field(pattern=r"^[a-z0-9_]{3,32}$")
 class Message(BaseModel):
+    retry_id: UUID | None = None
     body: str = Field(min_length=1,max_length=96000)
 @app.post("/chats")
 def direct(data:Direct, credentials=Depends(bearer)):
@@ -207,26 +210,33 @@ def direct(data:Direct, credentials=Depends(bearer)):
         if blocked(conn,uid,other): raise HTTPException(403,"Messaging unavailable")
         pair=":".join(sorted([str(uid),str(other)]))
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(pair,))
-        existing=conn.execute("SELECT chat_id FROM chat_members GROUP BY chat_id HAVING count(*)=2 AND count(*) FILTER (WHERE user_id IN (%s,%s))=2",(uid,other)).fetchone()
-        if existing: return {"id":str(existing[0])}
+        existing=conn.execute("""SELECT a.chat_id FROM chat_members a
+              JOIN chat_members b ON b.chat_id=a.chat_id AND b.user_id=%s
+              JOIN chats c ON c.id=a.chat_id AND c.secret=%s
+              WHERE a.user_id=%s AND NOT EXISTS (
+                  SELECT 1 FROM chat_members others WHERE others.chat_id=a.chat_id
+                  AND others.user_id NOT IN (%s,%s)) ORDER BY c.created_at,a.chat_id LIMIT 1""",
+              (other,data.secret,uid,uid,other)).fetchone()
+        if existing: return {"id":str(existing[0]),"secret":data.secret,"peer_id":str(other)}
         if conn.execute("SELECT message_permission FROM users WHERE id=%s",(other,)).fetchone()[0]!="all": raise HTTPException(403,"Messaging unavailable")
-        chat=conn.execute("INSERT INTO chats DEFAULT VALUES RETURNING id").fetchone()[0]
+        chat=conn.execute("INSERT INTO chats(secret) VALUES (%s) RETURNING id",(data.secret,)).fetchone()[0]
         conn.execute("INSERT INTO chat_members(chat_id,user_id) VALUES (%s,%s),(%s,%s)",(chat,uid,chat,other))
-        return {"id":str(chat)}
+        return {"id":str(chat),"secret":data.secret,"peer_id":str(other)}
 @app.get("/chats")
 def chats(credentials=Depends(bearer)):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
         with conn.cursor(row_factory=dict_row) as cur:
-            return cur.execute("SELECT c.id,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.bio END AS bio,u.id AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
-def history(token, chat, before=None, saved=False, pinned=False):
+            return cur.execute("SELECT c.id,c.secret,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.bio END AS bio,u.id AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
+def history(token, chat, before=None, saved=False, pinned=False, sync=False, limit=100):
     with db() as conn:
         uid = identify(conn, token)
         member(conn, uid, chat)
         bound_device(conn, token, uid)
         with conn.cursor(row_factory=dict_row) as cur:
             rows = cur.execute("""
-                SELECT m.id, m.sender_id, m.created_at, m.pinned,
+                SELECT m.id, m.sender_id, m.created_at, m.pinned, m.expires_at,
+                       m.delivered_at IS NOT NULL AS delivered,
                        EXISTS(SELECT 1 FROM message_attachments a WHERE a.message_id=m.id) AS has_attachment,
                        coalesce(p.saved, false) AS saved,
                        CASE WHEN m.e2ee_nonce IS NOT NULL OR m.e2ee_message_id IS NOT NULL
@@ -237,10 +247,17 @@ def history(token, chat, before=None, saved=False, pinned=False):
                   AND (NOT %s OR p.saved) AND (NOT %s OR m.pinned)
                   AND (%s::uuid IS NULL OR (m.created_at,m.id) < (
                       SELECT created_at,id FROM messages WHERE id=%s AND chat_id=%s))
-                ORDER BY m.created_at DESC,m.id DESC LIMIT 100
-            """, (uid, chat, saved, pinned, before, before, chat)).fetchall()
-            return [{**r, "id": str(r["id"]), "sender_id": str(r["sender_id"]),
+                ORDER BY m.created_at DESC,m.id DESC LIMIT %s
+            """, (uid, chat, saved, pinned, before, before, chat, limit)).fetchall()
+            page = [{**r, "expires_at":r["expires_at"].isoformat() if r["expires_at"] else None,
+                     "id": str(r["id"]), "sender_id": str(r["sender_id"]),
                      "created_at": r["created_at"].isoformat()} for r in reversed(rows)]
+            if sync:
+                devices = active_roster(conn,chat)
+                roster = [[str(d["id"]),str(d["user_id"]),d["encryption_key"],d["signing_key"]] for d in devices]
+                fingerprint = digest(json.dumps(["NEXCHAT/roster/v2",str(chat),roster],separators=(",",":")))
+                return page, fingerprint
+            return page
 
 
 @app.get("/chats/{chat}/messages")
@@ -287,15 +304,33 @@ def message_action(chat: UUID, message_id: UUID, data: MessageAction, credential
                 INSERT INTO message_preferences(message_id,user_id,saved) VALUES (%s,%s,%s)
                 ON CONFLICT(message_id,user_id) DO UPDATE SET saved=excluded.saved
             """, (message_id, uid, data.action == "save"))
+    chat_events.changed(chat)
     return {"ok": True}
+
+
+class Delivery(BaseModel):
+    ids: list[UUID] = Field(min_length=1,max_length=100)
+
+@app.post("/chats/{chat}/delivered")
+def delivered(chat:UUID, data:Delivery, credentials=Depends(bearer)):
+    with db() as conn:
+        uid = identify(conn,credentials.credentials)
+        member(conn,uid,chat)
+        bound_device(conn,credentials.credentials,uid)
+        result = conn.execute("""UPDATE messages SET delivered_at=now() WHERE chat_id=%s
+            AND id=ANY(%s) AND sender_id<>%s AND delivered_at IS NULL AND removed_at IS NULL
+            AND (expires_at IS NULL OR expires_at>now())""",(chat,data.ids,uid))
+    if result.rowcount:
+        chat_events.changed(chat)
+    return {"ok":True}
 
 
 @app.post("/chats/{chat}/messages",status_code=201)
 def send(chat:UUID,data:Message,credentials=Depends(bearer)):
-    return store_message(chat, data.body, credentials.credentials)
+    return store_message(chat, data.body, credentials.credentials, retry_id=data.retry_id)
 
 
-def store_message(chat, envelope, token, attachment=None):
+def store_message(chat, envelope, token, attachment=None, retry_id=None):
     with db() as conn:
         uid=identify(conn,token)
         member(conn,uid,chat)
@@ -305,8 +340,17 @@ def store_message(chat, envelope, token, attachment=None):
         for owner in sorted([str(uid),str(others[0][0])]):
             lock_devices(conn,owner)
         device=bound_device(conn,token,uid)
+        if retry_id is not None:
+            previous = conn.execute("""SELECT id,body FROM messages WHERE chat_id=%s AND
+                e2ee_message_id=%s AND sender_id=%s AND e2ee_sender_device=%s""",
+                (chat,retry_id,uid,device["id"])).fetchone()
+            if previous:
+                if previous[1] == envelope:
+                    return {"id":str(previous[0])}
+                raise HTTPException(409,"Encrypted message ID already used")
         roster=active_roster(conn,chat)
         mid=validate_multi(envelope,chat,device,roster, max_plain=5600 if premium_active(conn,uid) else 2800)
+        if retry_id is not None and mid != retry_id: raise HTTPException(422,"Mismatched encrypted message ID")
         row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id,expires_at) VALUES (%s,%s,%s,%s,%s,(SELECT CASE WHEN auto_delete_seconds>0 THEN now()+auto_delete_seconds*interval '1 second' END FROM chats WHERE id=%s)) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,envelope,device["id"],mid,chat)).fetchone()
         if not row: raise HTTPException(409,"Duplicate encrypted message")
         if attachment is not None:
@@ -318,7 +362,8 @@ def store_message(chat, envelope, token, attachment=None):
                 raise HTTPException(413, "Attachment storage quota reached")
             conn.execute("INSERT INTO message_attachments(message_id,ciphertext) VALUES (%s,%s)",
                          (row[0], attachment))
-        return {"id":str(row[0])}
+    chat_events.changed(chat)
+    return {"id":str(row[0])}
 MAX_ENVELOPE_BYTES = 48000
 MAX_FILE_BYTES = 8 * 1024 * 1024
 FILE_OVERHEAD = 12 + 16  # AES-GCM nonce and tag
@@ -395,23 +440,42 @@ async def realtime(ws:WebSocket,chat:UUID):
         if not isinstance(auth,dict): raise HTTPException(400)
         token=auth.get("token","")
         if not isinstance(token,str) or len(token)>128: raise HTTPException(401)
-        previous=None
-        while True:
-            rows=await asyncio.to_thread(history,token,chat)
-            if rows!=previous:
-                await ws.send_json(rows)
-                previous=rows
+        delta = auth.get("sync") == 2
+        previous = {}
+        previous_order = previous_keys = None
+        with chat_events.watch(chat) as wake:
+            # A single pending read also detects disconnects while waiting for a commit.
+            reader = asyncio.create_task(ws.receive())
             try:
-                event=await asyncio.wait_for(ws.receive(),timeout=2)
-                if event['type']=='websocket.disconnect': return
-                await ws.close(code=1008)
-                return
-            except asyncio.TimeoutError:
-                pass
+                while True:
+                    wake.clear()
+                    rows, keys = await asyncio.to_thread(history,token,chat,sync=True,limit=40 if delta else 100)
+                    current = {row["id"]:row for row in rows}
+                    order = list(current)
+                    if current!=previous or order!=previous_order or keys!=previous_keys:
+                        if delta:
+                            await ws.send_json({"type":"window","keys":keys,"ids":order,
+                                "upserts":[row for key,row in current.items() if previous.get(key)!=row]})
+                        else:
+                            await ws.send_json(rows)
+                        previous, previous_order, previous_keys = current, order, keys
+                    waiter = asyncio.create_task(wake.wait())
+                    try:
+                        await asyncio.wait((reader,waiter),timeout=6,return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        waiter.cancel()
+                        await asyncio.gather(waiter,return_exceptions=True)
+                    if reader.done():
+                        if reader.result()["type"]!="websocket.disconnect":
+                            await ws.close(code=1008)
+                        return
+            finally:
+                reader.cancel()
+                await asyncio.gather(reader,return_exceptions=True)
     except (HTTPException, asyncio.TimeoutError, ValueError):
         await ws.close(code=1008)
-    except WebSocketDisconnect:
-        pass
+    except (WebSocketDisconnect,asyncio.CancelledError):
+        return
 
 import base64, json
 
@@ -822,7 +886,8 @@ def chat_devices(chat:UUID,credentials=Depends(bearer)):
         uid=identify(conn,token)
         member(conn,uid,chat)
         bound_device(conn,token,uid)
-        return active_roster(conn,chat)
+        mode = conn.execute("SELECT secret FROM chats WHERE id=%s",(chat,)).fetchone()[0]
+        return [{**d,"chat_secret":mode} for d in active_roster(conn,chat)]
 
 def validate_multi(body,chat,device,roster,max_plain=2800):
     try:

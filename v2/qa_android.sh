@@ -17,6 +17,7 @@ done
 adb exec-out screencap -p >qa-report/login.png
 if [[ "$found" != 1 ]]; then echo 'APK login screen missing'; exit 1; fi
 echo 'Exact downloaded APK installed and login screen verified' | tee qa-report/smoke.txt
+adb shell dumpsys meminfo com.nexchat.nexchat >qa-report/login-meminfo.txt
 adb shell am force-stop com.nexchat.nexchat
 # The isolated QA build uses the runner's debug signing key, which differs
 # from the downloaded artifact. Remove only the disposable emulator install.
@@ -24,5 +25,6 @@ adb uninstall com.nexchat.nexchat | tee qa-report/isolated-reinstall.txt
 # A separate test build connects only to the isolated local TLS server.
 # The CA override lives exclusively inside integration_test, not production code.
 flutter test integration_test/chat_roundtrip_test.dart -d emulator-5554 \
+  --dart-define=NEXCHAT_QA_TIMINGS=true \
   --dart-define=API_URL=https://10.0.2.2:8443 \
   --dart-define=QA_CA="$(base64 -w0 /tmp/nexqa.crt)" 2>&1 | tee qa-report/chat-roundtrip.txt

@@ -684,3 +684,48 @@ def test_secret_chat_auto_delete_expired_attachment(api):
         assert conn.execute("SELECT body FROM messages WHERE id=%s",(mid,)).fetchone()[0]=="0"
         assert conn.execute("SELECT count(*) FROM message_attachments WHERE message_id=%s",(mid,)).fetchone()[0]==0
     assert api.put(timer,headers=b,json={"seconds":0}).is_success
+
+
+def test_ordinary_and_secret_chats_keep_distinct_history(api):
+    _, at = account("alpha")
+    _, bt = account("bravo")
+    device(api, at)
+    a = auth(at)
+    ordinary = api.post("/chats",headers=a,json={"username":"bravo"}).json()
+    secret = api.post("/chats",headers=a,json={"username":"bravo","secret":True}).json()
+    assert ordinary["id"] != secret["id"]
+    assert not ordinary["secret"] and secret["secret"]
+    assert api.post("/chats",headers=auth(bt),json={"username":"alpha","secret":True}).json()["id"] == secret["id"]
+    assert {c["secret"] for c in api.get("/chats",headers=a).json()} == {True,False}
+    assert api.get(f"/chats/{secret['id']}/devices",headers=a).json()[0]["chat_secret"]
+
+
+def test_delta_sync_delivery_and_idempotent_retransmission(api):
+    _, at = account("alpha")
+    _, bt = account("bravo")
+    a,b = auth(at),auth(bt)
+    sender,key = device(api,at)
+    receiver,_ = device(api,bt)
+    chat=api.post("/chats",headers=a,json={"username":"bravo"}).json()["id"]
+    path=f"/chats/{chat}/messages"
+    logical=str(uuid4())
+    box=main.canonical({"v":1,"n":b64(os.urandom(12)),"t":b64(os.urandom(16)),"c":b64(os.urandom(8))})
+    payload=main.canonical({"id":logical,"sender":sender["id"],"boxes":{d["id"]:box for d in (sender,receiver)}})
+    body={"body":main.canonical({"v":2,"payload":payload,"sig":signature(key,["NEXCHAT/message/v2",chat,payload])}),"retry_id":logical}
+    with api.websocket_connect(f"/ws/chats/{chat}") as sock:
+        sock.send_json({"token":bt,"sync":2})
+        initial=sock.receive_json()
+        assert initial["ids"]==[] and len(initial["keys"])==64
+        posted=api.post(path,headers=a,json=body)
+        assert posted.status_code==201
+        mid=posted.json()["id"]
+        event=sock.receive_json()
+        assert event["ids"]==[mid] and not event["upserts"][0]["delivered"]
+        assert api.post(path,headers=a,json=body).json()=={"id":mid}
+        assert len(api.get(path,headers=a).json())==1
+        assert api.post(f"/chats/{chat}/delivered",headers=a,json={"ids":[mid]}).is_success
+        assert not api.get(path,headers=a).json()[0]["delivered"]
+        assert api.post(f"/chats/{chat}/delivered",headers=b,json={"ids":[mid]}).is_success
+        assert sock.receive_json()["upserts"][0]["delivered"]
+        assert api.put(f"{path}/{mid}",headers=b,json={"action":"hide"}).is_success
+        assert sock.receive_json()["ids"]==[]
