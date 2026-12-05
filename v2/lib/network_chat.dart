@@ -56,7 +56,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  }
  Future<void> add() async {
  String name='';bool secret=false;
- final result=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('Новый чат'),content:StatefulBuilder(builder:(context,update)=>Column(mainAxisSize:MainAxisSize.min,children:[TextField(autofocus:true,onChanged:(v)=>name=v,decoration:const InputDecoration(hintText:'@username')),SwitchListTile(title:const Text('Секретный чат'),subtitle:const Text('С обязательной сверкой ключей'),value:secret,onChanged:(v)=>update(()=>secret=v))])),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,name.trim().replaceFirst(RegExp(r'^@'),'')),child:const Text('Открыть'))]));
+ final result=await showDialog<String>(context:context,builder:(c)=>AlertDialog(scrollable:true,title:const Text('Новый чат'),content:StatefulBuilder(builder:(context,update)=>Column(mainAxisSize:MainAxisSize.min,children:[TextField(onChanged:(v)=>name=v,decoration:const InputDecoration(hintText:'@username')),SwitchListTile(title:const Text('Секретный чат'),subtitle:const Text('С обязательной сверкой ключей'),value:secret,onChanged:(v)=>update(()=>secret=v))])),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,name.trim().replaceFirst(RegExp(r'^@'),'')),child:const Text('Открыть'))]));
  if(result==null||result.isEmpty)return;
  try{final r=await http.post(Uri.parse('$base/chats'),headers:headers,body:jsonEncode({'username':result,'secret':secret})).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();final data=Map<String,dynamic>.from(jsonDecode(r.body) as Map);if(secret&&data['secret']!=true)throw StateError('Сервер не поддерживает секретные чаты');if(mounted)open({...data,'title':result});unawaited(refresh());}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось создать чат. Проверьте имя пользователя.')));}
  }
@@ -282,13 +282,14 @@ class _LiveChatState extends State<LiveChat>{
  if(preparing||disposed||candidateRoster==null||safetyCode==null)return;
  final roster=candidateRoster!,code=safetyCode!;
  final agreed=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
+ scrollable:true,
  title:const Text('Проверка устройств переписки'),
- content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+ content:Column(mainAxisSize:MainAxisSize.min,children:[
  Text('Ваших устройств: ${roster.where((d)=>d['user_id']==widget.uid).length}. У собеседника: ${roster.where((d)=>d['user_id']!=widget.uid).length}. Проверьте количество и полный код лично с собеседником. После добавления или отзыва устройства код изменится.'),
  for(final d in roster)FutureBuilder<String>(future:widget.multi.deviceCode(d),builder:(context,snapshot)=>ListTile(dense:true,title:Text(d['user_id']==widget.uid?'Ваше устройство':'Устройство собеседника'),subtitle:SelectableText(snapshot.data??'Проверка ключа…'))),
  const SizedBox(height:16),SelectableText(code,textAlign:TextAlign.center,style:const TextStyle(fontSize:19,fontFamily:'monospace')),
  const SizedBox(height:12),const Text('Не подтверждайте код, полученный в этой переписке.')
- ])),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Коды совпадают'))]));
+ ]),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Коды совпадают'))]));
  if(agreed!=true||!mounted||disposed||candidateRoster!=roster)return;
  try{final fresh=await widget.multi.roster(chatId);if(await widget.multi.fingerprint(chatId,fresh)!=code)throw StateError('Состав устройств изменился');await widget.multi.trust(chatId,fresh);await prepare();}
  catch(e){if(mounted&&!disposed)setState(()=>keyError=e.toString());}
@@ -552,10 +553,54 @@ class _LiveChatState extends State<LiveChat>{
  final look=widget.prefs.lookFor(chatId);
  final composerColor=look.composer==null?Theme.of(context).colorScheme.surfaceContainerHighest:Color(look.composer!);
  final composerText=ThemeData.estimateBrightnessForColor(composerColor)==Brightness.dark?Colors.white:Colors.black;
- final bar=AppBar(automaticallyImplyLeading:!widget.embedded,title:InkWell(onTap:openContact,child:Row(children:[CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),const SizedBox(width:10),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),Text(verifiedRoster==null?'Подключение E2EE…':connected?(secret?'Секретный чат · ключи сверены':'E2EE'):'E2EE · подключение…',style:const TextStyle(fontSize:12))]))])),actions:[IconButton(tooltip:'Оформление этого чата',onPressed:()=>widget.prefs.openAppearance(context,chatId),icon:const Icon(Icons.palette_outlined)),IconButton(tooltip:'NEX Games · локальная игра',onPressed:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())),icon:const Icon(Icons.sports_esports)),if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
- PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
- PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
- PopupMenuItem(value:HistoryView.pinned,child:Text('Закреплённые сообщения'))]),if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock))]);
+ final compactHeader=MediaQuery.sizeOf(context).width<(widget.embedded?1000:480);
+ final bar=AppBar(
+   automaticallyImplyLeading:!widget.embedded,
+   title:InkWell(onTap:openContact,child:Row(children:[
+     if(!compactHeader)...[
+       CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),
+       const SizedBox(width:10),
+     ],
+     Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[
+       Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),
+       Text(verifiedRoster==null?'Подключение E2EE…':connected?(secret?'Секретный чат · ключи сверены':'E2EE'):'E2EE · подключение…',maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12)),
+     ])),
+   ])),
+   actions:[
+     if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock)),
+     if(compactHeader)
+       PopupMenuButton<String>(
+         tooltip:'Действия чата',
+         onSelected:(value){
+           switch(value){
+             case 'appearance': widget.prefs.openAppearance(context,chatId); break;
+             case 'games': Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())); break;
+             case 'search': openHistory(HistoryView.search); break;
+             case 'saved': openHistory(HistoryView.saved); break;
+             case 'pinned': openHistory(HistoryView.pinned); break;
+           }
+         },
+         itemBuilder:(_)=>[
+           const PopupMenuItem(value:'appearance',child:Text('Оформление этого чата')),
+           const PopupMenuItem(value:'games',child:Text('NEX Games · локальная игра')),
+           if(verifiedRoster!=null)...const [
+             PopupMenuItem(value:'search',child:Text('Поиск в переписке')),
+             PopupMenuItem(value:'saved',child:Text('Избранные сообщения')),
+             PopupMenuItem(value:'pinned',child:Text('Закреплённые сообщения')),
+           ],
+         ],
+       )
+     else ...[
+       IconButton(tooltip:'Оформление этого чата',onPressed:()=>widget.prefs.openAppearance(context,chatId),icon:const Icon(Icons.palette_outlined)),
+       IconButton(tooltip:'NEX Games · локальная игра',onPressed:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())),icon:const Icon(Icons.sports_esports)),
+       if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
+         PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
+         PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
+         PopupMenuItem(value:HistoryView.pinned,child:Text('Закреплённые сообщения')),
+       ]),
+     ],
+   ],
+ );
  final Widget body;
  final blocked=accessDenied || verifiedRoster==null && (secret || candidateRoster!=null);
  final pending=<ChatRow>[...widget.outbox.items.where((i)=>i['chat']==chatId),...accepted.values];
