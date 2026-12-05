@@ -1562,6 +1562,85 @@ def ai_rewrite(data:AiRewrite,credentials=Depends(bearer)):
     except Exception:
         raise HTTPException(503,"NEX AI response unavailable") from None
 
+# Standalone AI chat: separate from all encrypted messenger data.
+# Operator must explicitly enable this only on a compliant Groq Free plan.
+from threading import BoundedSemaphore
+
+NEX_AI_CHAT_MODELS = {
+    "fast": ("openai/gpt-oss-20b", "GPT-OSS 20B"),
+    "smart": ("openai/gpt-oss-120b", "GPT-OSS 120B"),
+    "qwen": ("qwen/qwen3.8-27b", "Qwen 3.8 27B"),
+}
+_ai_chat_slots = BoundedSemaphore(2)
+
+
+def free_ai_configured():
+    return os.environ.get("NEX_AI_FREE_ENABLED") == "1" and bool(os.environ.get("GROQ_API_KEY"))
+
+
+class AiChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class AiChatRequest(BaseModel):
+    model: Literal["fast", "smart", "qwen"]
+    messages: list[AiChatTurn] = Field(min_length=1, max_length=11)
+    consent: Literal[True]
+
+
+@app.get("/nex-ai/chat/models")
+def ai_chat_models(credentials=Depends(bearer)):
+    with db() as conn:
+        identify(conn, credentials.credentials)
+    return {"configured": free_ai_configured(), "models": [
+        {"id": key, "name": name, "provider": "Groq"} for key, (_, name) in NEX_AI_CHAT_MODELS.items()
+    ]}
+
+
+@app.post("/nex-ai/chat")
+def ai_chat(data: AiChatRequest, credentials=Depends(bearer)):
+    import requests
+    with db() as conn:
+        uid = identify(conn, credentials.credentials)
+    if not free_ai_configured():
+        raise HTTPException(503, "Free AI not configured")
+    if len(data.messages) % 2 != 1 or any(
+        m.role != ("user" if i % 2 == 0 else "assistant") or not m.content.strip()
+        for i, m in enumerate(data.messages)
+    ) or sum(len(m.content.encode("utf-8")) for m in data.messages) > 12000:
+        raise HTTPException(422, "Invalid conversation")
+    if not allowed(("ai-chat", str(uid)), 10, 3600) or not allowed(("ai-chat-global",), 60, 3600):
+        raise HTTPException(429, "AI usage limit")
+    if not _ai_chat_slots.acquire(blocking=False):
+        raise HTTPException(429, "AI busy")
+    model_id, name = NEX_AI_CHAT_MODELS[data.model]
+    try:
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]},
+            json={"model": model_id, "messages": [
+                {"role": "system", "content": "You are NEX AI, a helpful AI assistant, not a person. Reply in the user's language. Be accurate, age-appropriate and safe. Do not solicit personal information or claim to access private chats, files, or external tools."},
+                *[m.model_dump() for m in data.messages],
+            ], "max_completion_tokens": 2048, "stream": False},
+            timeout=(5, 40), allow_redirects=False,
+        )
+        if response.status_code == 429:
+            raise HTTPException(429, "Provider usage limit")
+        if response.status_code != 200:
+            raise ValueError("Provider unavailable")
+        value = response.json()["choices"][0]["message"]["content"]
+        if not isinstance(value, str) or not value.strip() or len(value.encode("utf-8")) > 16000:
+            raise ValueError("Invalid answer")
+        return {"text": value.strip(), "model": data.model, "name": name}
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "AI response unavailable") from None
+    finally:
+        _ai_chat_slots.release()
+
+
 # The same audience rules apply to channel posts and camera broadcasts.
 def social_visible(conn, viewer, owner, audience):
     if viewer==owner:return True
