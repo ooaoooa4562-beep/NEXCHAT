@@ -261,11 +261,30 @@ def chats(credentials=Depends(bearer)):
         uid=identify(conn,credentials.credentials)
         with conn.cursor(row_factory=dict_row) as cur:
             return cur.execute("SELECT c.id,c.secret,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.bio END AS bio,u.id AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
+def history_access(conn, token, chat):
+    # Preserve the existing 401 -> 404 -> 403 precedence in one round trip.
+    row = conn.execute("""
+        SELECT s.user_id,
+               EXISTS (SELECT 1 FROM chat_members m
+                       WHERE m.chat_id=%s AND m.user_id=s.user_id),
+               EXISTS (SELECT 1 FROM e2ee_devices d
+                       WHERE d.id=s.e2ee_device_id AND d.user_id=s.user_id
+                         AND d.state='active')
+        FROM sessions s JOIN users u ON u.id=s.user_id
+        WHERE s.token_hash=%s AND s.expires_at>now() AND u.email_verified
+    """, (chat, digest(token))).fetchone()
+    if not row:
+        raise HTTPException(401, "Invalid session")
+    if not row[1]:
+        raise HTTPException(404, "Chat not found")
+    if not row[2]:
+        raise HTTPException(403, "Approve this device first")
+    return row[0]
+
+
 def history(token, chat, before=None, saved=False, pinned=False, sync=False, limit=100):
     with db() as conn:
-        uid = identify(conn, token)
-        member(conn, uid, chat)
-        bound_device(conn, token, uid)
+        uid = history_access(conn, token, chat)
         with conn.cursor(row_factory=dict_row) as cur:
             rows = cur.execute("""
                 SELECT m.id, m.sender_id, m.created_at, m.pinned, m.expires_at,
