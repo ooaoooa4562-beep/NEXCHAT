@@ -33,11 +33,13 @@ def api(monkeypatch):
                 for migration in migrations:
                     conn.execute(migration.read_text())
                 conn.execute(migrations[-1].read_text())
-            monkeypatch.setattr(main, "db", connect)
-            # Independent tests have independent limiter state.
-            main.limits.clear()
-            with TestClient(main.app) as client:
-                yield client
+            # Exercise the production pool against the disposable schema.
+            with main.make_db_pool(dsn, options=f"-csearch_path={schema}") as pool:
+                monkeypatch.setattr(main, "db", pool.connection)
+                # Independent tests have independent limiter state.
+                main.limits.clear()
+                with TestClient(main.app) as client:
+                    yield client
         finally:
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
@@ -729,3 +731,36 @@ def test_delta_sync_delivery_and_idempotent_retransmission(api):
         assert sock.receive_json()["upserts"][0]["delivered"]
         assert api.put(f"{path}/{mid}",headers=b,json={"action":"hide"}).is_success
         assert sock.receive_json()["ids"]==[]
+
+
+def test_connection_pool_reuses_connection_and_rolls_back():
+    # A separate single-slot pool makes reuse deterministic; never use production.
+    dsn = os.environ["NEXCHAT_TEST_DATABASE_URL"]
+    with main.make_db_pool(dsn, max_size=1) as pool:
+        with pool.connection() as conn:
+            pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+        with pytest.raises(RuntimeError):
+            with pool.connection() as conn:
+                assert conn.execute("SELECT pg_backend_pid()").fetchone()[0] == pid
+                conn.execute("CREATE TEMP TABLE pool_rollback_probe (id integer)")
+                raise RuntimeError("rollback probe")
+        with pool.connection() as conn:
+            assert conn.execute("SELECT pg_backend_pid()").fetchone()[0] == pid
+            assert conn.execute("SELECT to_regclass('pg_temp.pool_rollback_probe')").fetchone()[0] is None
+
+
+def test_history_access_keeps_status_codes_and_revocation(api):
+    _, at = account("alice")
+    _, bt = account("bravo")
+    _, ct = account("charlie")
+    chat = api.post("/chats", headers=auth(at), json={"username":"bravo"}).json()["id"]
+    path = f"/chats/{chat}/messages"
+    assert api.get(path, headers=auth("invalid-token")).status_code == 401
+    assert api.get(path, headers=auth(ct)).status_code == 404
+    assert api.get(path, headers=auth(bt)).status_code == 403
+    device(api, bt)
+    assert api.get(path, headers=auth(bt)).status_code == 200
+    with main.db() as conn:
+        conn.execute("UPDATE sessions SET expires_at=now()-interval '1 second' WHERE token_hash=%s",
+                     (main.digest(bt),))
+    assert api.get(path, headers=auth(bt)).status_code == 401
