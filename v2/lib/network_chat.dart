@@ -43,22 +43,23 @@ class _NetworkHomeState extends State<NetworkHome>{
  late final NexE2ee e2ee;
  late final MultiE2ee multi;
  late final ChatOutbox outbox;
+ final chatApiClient=http.Client();
  Future<void> registerDevice() async {await multi.register('NEXCHAT / ${Platform.operatingSystem}');}
  Future<void> deviceSettings() async {await Navigator.push(context,MaterialPageRoute(builder:(_)=>DeviceSettings(multi:multi)));if(mounted)setState(()=>selected=null);}
  String folder='Все чаты';
  void preferenceChanged(){if(!mounted)return;timer?.cancel();timer=Timer.periodic(Duration(seconds:prefs.saver?30:10),(_)=>refresh());setState((){});}
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
  @override void initState(){super.initState();e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);outbox=ChatOutbox(multi);unawaited(outbox.start().catchError((Object _){}));registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());billing=PlayBilling(prefs,base,widget.token);unawaited(billing.start());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});refresh();preferenceChanged();}
- @override void dispose(){timer?.cancel();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
+ @override void dispose(){timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
  Future<void> refresh() async {
  if(loading)return;loading=true;
- try{final r=await http.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
+ try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
  }
  Future<void> add() async {
  String name='';bool secret=false;
  final result=await showDialog<String>(context:context,builder:(c)=>AlertDialog(scrollable:true,title:const Text('Новый чат'),content:StatefulBuilder(builder:(context,update)=>Column(mainAxisSize:MainAxisSize.min,children:[TextField(onChanged:(v)=>name=v,decoration:const InputDecoration(hintText:'@username')),SwitchListTile(title:const Text('Секретный чат'),subtitle:const Text('С обязательной сверкой ключей'),value:secret,onChanged:(v)=>update(()=>secret=v))])),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,name.trim().replaceFirst(RegExp(r'^@'),'')),child:const Text('Открыть'))]));
  if(result==null||result.isEmpty)return;
- try{final r=await http.post(Uri.parse('$base/chats'),headers:headers,body:jsonEncode({'username':result,'secret':secret})).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();final data=Map<String,dynamic>.from(jsonDecode(r.body) as Map);if(secret&&data['secret']!=true)throw StateError('Сервер не поддерживает секретные чаты');if(mounted)open({...data,'title':result});unawaited(refresh());}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось создать чат. Проверьте имя пользователя.')));}
+ try{final r=await chatApiClient.post(Uri.parse('$base/chats'),headers:headers,body:jsonEncode({'username':result,'secret':secret})).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();final data=Map<String,dynamic>.from(jsonDecode(r.body) as Map);if(secret&&data['secret']!=true)throw StateError('Сервер не поддерживает секретные чаты');if(mounted)open({...data,'title':result});unawaited(refresh());}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось создать чат. Проверьте имя пользователя.')));}
  }
  Future<void> replyToStory(Map<String,dynamic> story) async {
   final matches=chats.where((c)=>c['secret']!=true && c['peer_id'].toString()==story['user_id'].toString()).toList();
