@@ -18,6 +18,8 @@ class MultiE2ee {
  static const storage=SecureStore();
  final _random=Random.secure();
  final _ed=Ed25519();
+ final http.Client _transport=http.Client();
+ void closeTransport()=>_transport.close();
  Future<SimpleKeyPair>? _signing;
  Map<String,dynamic>? device;
  String get uid=>core.userId;
@@ -36,7 +38,7 @@ class MultiE2ee {
   final uri=Uri.parse('$base$path');
   if(uri.scheme!='https')throw StateError('HTTPS required');
   final h={'Authorization':'Bearer $token','Content-Type':'application/json'};
-  final r=await (method=='PUT'?http.put(uri,headers:h,body:jsonEncode(body)):method=='POST'?http.post(uri,headers:h,body:jsonEncode(body)):http.get(uri,headers:h)).timeout(const Duration(seconds:30));
+  final r=await (method=='PUT'?_transport.put(uri,headers:h,body:jsonEncode(body)):method=='POST'?_transport.post(uri,headers:h,body:jsonEncode(body)):_transport.get(uri,headers:h)).timeout(const Duration(seconds:30));
   if(r.statusCode!=200)throw DeviceAccessException(r.statusCode);
   return jsonDecode(r.body);
  }

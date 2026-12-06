@@ -48,7 +48,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  late final MultiE2ee multi;
  late final ChatOutbox outbox;
  final chatApiClient=http.Client();
- Future<void> registerDevice() async {await multi.register('NEXCHAT / ${Platform.operatingSystem}');}
+ Future<void> registerDevice() async {final device=await multi.register('NEXCHAT / ${Platform.operatingSystem}');if(mounted&&foreground&&device['state']=='active')outbox.connections.warm();}
  Future<void> deviceSettings() async {await Navigator.push(context,MaterialPageRoute(builder:(_)=>DeviceSettings(multi:multi)));if(mounted)setState(()=>selected=null);}
  String folder='Все чаты';
  void preferenceChanged(){if(!mounted)return;timer?.cancel();if(foreground)timer=Timer.periodic(Duration(seconds:prefs.saver?30:10),(_)=>refresh());setState((){});}
@@ -60,12 +60,13 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    if(foreground==active)return;
    foreground=active;preferenceChanged();
    if(!active)outbox.connections.suspend();
-   if(active){unawaited(refresh());outbox.wake();}
+   if(active){outbox.connections.resume();if(multi.device?['state']=='active')outbox.connections.warm();unawaited(refresh());outbox.wake();}
  }
  @override void dispose(){WidgetsBinding.instance.removeObserver(this);timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
  Future<void> refresh() async {
  if(loading)return;loading=true;
- try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
+ if(foreground&&multi.device?['state']=='active')outbox.connections.warm();
+ try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');if(foreground)unawaited(outbox.warmHistory(chats));}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
  }
  Future<void> add() async {
  String name='';bool secret=false;
@@ -82,7 +83,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  }
  void open(Map<String,dynamic> chat){openedChat=ChatTiming.start();if(MediaQuery.sizeOf(context).width>=720){setState(()=>selected=chat);}else{Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString())));}}
  Future<void> debugReload() async {while(loading){await Future<void>.delayed(const Duration(milliseconds:100));if(!mounted)return;}await refresh();if(error!=null)throw StateError('Refresh failed');}
- Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];chatListResponse=null;selected=null;});await ChatCache.clearAccount(widget.profile['id'].toString());await debugReload();}
+ Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];chatListResponse=null;selected=null;});outbox.clearHistoryMemory();await ChatCache.clearAccount(widget.profile['id'].toString());await debugReload();}
  Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add)));if(updated!=null&&mounted){if(updated['account_removed']==true){await widget.logout();}else{setState(()=>widget.profile.addAll(updated));}}}
  Widget list(){
  final tabs=['Все чаты',...prefs.folders.keys,'Архив'];
@@ -261,7 +262,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  String get path=>'/chats/$chatId';
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
  void appearanceChanged(){if(mounted&&!disposed)setState((){});}
- @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);ChatTiming.painted('chat_frame',widget.opened);widget.prefs.addListener(appearanceChanged);draft=ChatDraft(widget.uid,chatId);cache=ChatCache(widget.uid,chatId);scroll.addListener(scrollChanged);
+ @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);ChatTiming.painted('chat_frame',widget.opened);widget.prefs.addListener(appearanceChanged);draft=ChatDraft(widget.uid,chatId);cache=secret?ChatCache(widget.uid,chatId):widget.outbox.historyCache(chatId);scroll.addListener(scrollChanged);
  widget.outbox.addListener(observeQueue);
  receipts=widget.outbox.acknowledgements.stream.listen((row){if(disposed||row['chat']!=chatId)return;
    if(!messages.any((m)=>m['client_id']==row['id']))setState(()=>accepted[row['id']]=row);});
@@ -273,16 +274,20 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  try{
   final device=widget.multi.device?['state']=='active'?widget.multi.device!:await widget.multi.register('NEXCHAT / ${Platform.operatingSystem}');
   if(device['state']!='active')throw StateError('Подтвердите это устройство в разделе доверенных устройств на старом устройстве.');
+  widget.outbox.connections.warm();
   final roster=await widget.multi.roster(chatId);
   if(roster.any((d)=>d['chat_secret']==true))resolvedSecret=true;
   final expected=widget.chat['peer_id']?.toString();
   if(expected!=null&&roster.any((d)=>d['user_id']!=widget.uid&&d['user_id']!=expected))throw StateError('Участник изменился');
-  final fingerprint=await widget.multi.fingerprint(chatId,roster);
+  final fingerprintFuture=widget.multi.fingerprint(chatId,roster);
+  final previousFuture=MultiE2ee.storage.read(key:widget.multi.pinKey(chatId));
   final trusted=await widget.multi.establish(chatId,roster,secret:secret);
-  final previous=await MultiE2ee.storage.read(key:widget.multi.pinKey(chatId));
+  final fingerprint=await fingerprintFuture;
+  final previous=await previousFuture;
   if(!mounted||disposed)return;
   accessDenied=false;
-  setState((){candidateRoster=roster;safetyCode=fingerprint;verifiedRoster=trusted?roster:null;localPin=trusted?fingerprint:null;
+  final stalePin=localPin!=null&&localPin!=fingerprint;
+  setState((){if(stalePin){messages=[];older.clear();decoded.clear();wire.clear();window=[];hasSnapshot=false;}candidateRoster=roster;safetyCode=fingerprint;verifiedRoster=trusted?roster:null;localPin=trusted?fingerprint:null;
     if(!trusted){messages=[];older.clear();decoded.clear();wire.clear();window=[];keyError=previous==null?'Сверьте код секретного чата с собеседником.':'Состав устройств изменился. Перед отправкой сверьте новый код с собеседником.';}});
   if(!trusted && !secret){await cache.save(fingerprint,[]);}
   if(trusted && !disposed){widget.outbox.rememberRoster(chatId,roster);widget.outbox.wake();unawaited(connect());}

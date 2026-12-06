@@ -10,7 +10,11 @@ class ConnectionManager {
   final _subscriptions = <int, ChatSubscription>{};
   WebSocket? _socket;
   int _next = 0, _epoch = 0;
-  bool _opening = false, _disposed = false;
+  bool _opening = false, _disposed = false, _suspended = false;
+
+  /// Start the handshake while the chat list is on screen.
+  void warm() { if (!_disposed && !_suspended) unawaited(_ensure()); }
+  void resume() { _suspended = false; }
 
   ChatSubscription subscribe(String chat, void Function(String) onFrame,
       void Function() onLost) {
@@ -40,7 +44,7 @@ class ConnectionManager {
   }
 
   Future<void> _ensure() async {
-    if (_disposed || _opening || _socket != null || _subscriptions.isEmpty) return;
+    if (_disposed || _suspended || _opening || _socket != null) return;
     _opening = true;
     final epoch = ++_epoch;
     final http = HttpClient()..connectionTimeout = const Duration(seconds: 15);
@@ -117,7 +121,7 @@ class ConnectionManager {
   }
 
   /// Called on app background; the chat layer re-verifies keys on resume.
-  void suspend() => _lost(_epoch);
+  void suspend() { _suspended = true; _lost(_epoch); }
 
   void dispose() {
     _disposed = true;

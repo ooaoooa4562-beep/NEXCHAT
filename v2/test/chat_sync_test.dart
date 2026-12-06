@@ -66,6 +66,23 @@ void main(){
     expect(await cache.load('changed'),isEmpty);
     expect(await ChatCache('b','chat').load('key'),isEmpty);
   });
+  test('Warm history remains bounded, follows pin and updates immediately',()async{
+    final cache=ChatCache('warm','chat',memory:true);
+    final rows=List.generate(50,(i)=><String,dynamic>{
+      'id':'$i','verified':true,'body':'message $i','expires_at':null
+    });
+    await cache.save('pin',rows);
+    expect((await cache.load('pin')).map((r)=>r['id']),List.generate(40,(i)=>'${i+10}'));
+    expect(await cache.load('wrong'),isEmpty);
+    final update=cache.save('pin',rows.take(1).toList());
+    expect((await cache.load('pin')).single['id'],'0');
+    await update;
+    final deletion=cache.save('pin',[]);
+    expect(await cache.load('pin'),isEmpty);
+    await deletion;
+    cache.forgetMemory();
+    expect(await cache.load('pin'),isEmpty);
+  });
   test('Two queued messages survive restart and a lost response without re-encryption',()async{
     final a=await makeDevice('alice','a1'),b=await makeDevice('bob','b1');
     final rows=[await entry(a),await entry(b)],multi=ReadyChat([]);

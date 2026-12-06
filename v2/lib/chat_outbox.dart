@@ -18,6 +18,47 @@ class ChatOutbox extends ChangeNotifier {
   final http.Client client;
   final MultiE2ee multi;
   late final connections = ConnectionManager(multi.base, multi.token);
+  final _historyMemory = <String, ChatCache>{};
+  int _historyEpoch = 0;
+  bool _warmingHistory = false;
+
+  ChatCache historyCache(String chat) {
+    final existing = _historyMemory.remove(chat);
+    final entry = existing ?? ChatCache(multi.uid, chat, memory: true);
+    _historyMemory[chat] = entry;
+    while (_historyMemory.length > 8) {
+      _historyMemory.remove(_historyMemory.keys.first)?.forgetMemory();
+    }
+    return entry;
+  }
+
+  void clearHistoryMemory() {
+    _historyEpoch++;
+    for (final cache in _historyMemory.values) {
+      cache.forgetMemory();
+    }
+    _historyMemory.clear();
+  }
+
+  /// Warm only a few ordinary chats, and only data already cached securely.
+  Future<void> warmHistory(List<dynamic> chats) async {
+    if (stopped || _warmingHistory) return;
+    _warmingHistory = true;
+    final epoch = _historyEpoch;
+    try {
+      for (final chat in chats.where((c) => c['secret'] != true).take(3)) {
+        if (stopped || epoch != _historyEpoch) break;
+        final id = chat['id'].toString();
+        final pin = await MultiE2ee.storage.read(key: multi.pinKey(id));
+        if (stopped || epoch != _historyEpoch) break;
+        if (pin != null) await historyCache(id).load(pin);
+      }
+    } catch (_) {
+      // A cache miss must never prevent the normal network path.
+    } finally {
+      _warmingHistory = false;
+    }
+  }
   final Directory? directory;
   late OutboxJournal journal;
   Future<void>? _ready;
@@ -133,12 +174,15 @@ class ChatOutbox extends ChangeNotifier {
     });
     wake();
   }
-  @override void dispose(){stopped=true;connections.dispose();client.close();retry?.cancel();acknowledgements.close();super.dispose();}
+  @override void dispose(){stopped=true;connections.dispose();clearHistoryMemory();multi.closeTransport();client.close();retry?.cancel();acknowledgements.close();super.dispose();}
 }
 
 class ChatCache {
-  ChatCache(this.uid,this.chat);
+  ChatCache(this.uid,this.chat,{bool memory=false}):_memoryEnabled=memory;
   final String uid,chat;
+  bool _memoryEnabled;
+  String? _memoryRaw;
+  void forgetMemory(){_memoryEnabled=false;_memoryRaw=null;}
   String get key=>'nexchat.history.cache.v1.$uid.$chat';
   static const store=SecureStore();
   static Future<void> _writes=Future.value();
@@ -151,16 +195,27 @@ class ChatCache {
     await store.delete(key:_index(uid));
   });
   Future<List<ChatRow>> load(String pin) async{
-    await _writes;
-    final raw=await store.read(key:key);
-    if(raw==null)return [];
+    var raw=_memoryRaw;
+    if(raw==null){
+      await _writes;
+      final disk=await store.read(key:key);
+      if(_memoryEnabled){
+        _memoryRaw ??= disk ?? '';
+        raw=_memoryRaw;
+      }else{
+        raw=disk;
+      }
+    }
+    if(raw==null||raw.isEmpty)return [];
     final data=jsonDecode(raw) as Map;
     if(data['pin']!=pin)return [];
     return (data['rows'] as List).cast<ChatRow>();
   }
   Future<void> save(String pin,List<ChatRow> rows) {
-    final recent=rows.reversed.take(24).where((r)=>r['verified']==true && r['file']==null &&
+    final recent=rows.reversed.take(40).where((r)=>r['verified']==true && r['file']==null &&
       r.containsKey('expires_at') && r['expires_at']==null).toList().reversed.toList();
+    final encoded=recent.isEmpty?'':jsonEncode({'pin':pin,'rows':recent});
+    if(_memoryEnabled)_memoryRaw=encoded;
     return serialize(()async{
       final raw=await store.read(key:_index(uid));
       final chats=raw==null?<String>[]:(jsonDecode(raw) as List).cast<String>();
@@ -169,7 +224,7 @@ class ChatCache {
       }else{
         chats.remove(chat);chats.add(chat);
         while(chats.length>8){await store.delete(key:'nexchat.history.cache.v1.$uid.${chats.removeAt(0)}');}
-        await store.write(key:key,value:jsonEncode({'pin':pin,'rows':recent}));
+        await store.write(key:key,value:encoded);
       }
       await store.write(key:_index(uid),value:jsonEncode(chats));
     });
