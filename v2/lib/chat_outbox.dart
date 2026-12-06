@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'multi_e2ee.dart';
+import 'connection_manager.dart';
 import 'outbox_journal.dart';
 import 'secure_store.dart';
 
@@ -16,6 +17,7 @@ class ChatOutbox extends ChangeNotifier {
   ChatOutbox(this.multi,{http.Client? transport,this.directory}):client=transport??http.Client();
   final http.Client client;
   final MultiE2ee multi;
+  late final connections = ConnectionManager(multi.base, multi.token);
   final Directory? directory;
   late OutboxJournal journal;
   Future<void>? _ready;
@@ -131,7 +133,7 @@ class ChatOutbox extends ChangeNotifier {
     });
     wake();
   }
-  @override void dispose(){stopped=true;client.close();retry?.cancel();acknowledgements.close();super.dispose();}
+  @override void dispose(){stopped=true;connections.dispose();client.close();retry?.cancel();acknowledgements.close();super.dispose();}
 }
 
 class ChatCache {

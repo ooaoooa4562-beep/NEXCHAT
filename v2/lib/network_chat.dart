@@ -8,6 +8,7 @@ import 'account_settings.dart';
 import 'chat_preferences.dart';
 import 'conversation_tools.dart';
 import 'chat_outbox.dart';
+import 'connection_manager.dart';
 import 'chat_timing.dart';
 import 'attachments.dart';
 import 'contact_profile.dart';
@@ -58,6 +59,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    final active=state==AppLifecycleState.resumed;
    if(foreground==active)return;
    foreground=active;preferenceChanged();
+   if(!active)outbox.connections.suspend();
    if(active){unawaited(refresh());outbox.wake();}
  }
  @override void dispose(){WidgetsBinding.instance.removeObserver(this);timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
@@ -190,7 +192,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    });
  }
  List<Map<String,dynamic>> messages=[];
- WebSocket? socket;
+ ChatSubscription? subscription;
  Timer? retry;
  int reconnects=0;
  final jitter=Random();
@@ -267,9 +269,8 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  Future<void> prepare() async {
  if(preparing||disposed||!foreground)return;
  setState((){preparing=true;keyError=null;verifiedRoster=null;candidateRoster=null;safetyCode=null;connected=false;});
- replyBaseline=false;generation++;retry?.cancel();final old=socket;socket=null;
+ replyBaseline=false;generation++;retry?.cancel();subscription?.close();subscription=null;
  try{
-  await old?.close();
   final device=widget.multi.device?['state']=='active'?widget.multi.device!:await widget.multi.register('NEXCHAT / ${Platform.operatingSystem}');
   if(device['state']!='active')throw StateError('Подтвердите это устройство в разделе доверенных устройств на старом устройстве.');
   final roster=await widget.multi.roster(chatId);
@@ -331,13 +332,13 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  Future<void> connect() async{
  if(disposed||!foreground||verifiedRoster==null)return;
  final attempt=++generation;
+ retry?.cancel();
+ subscription?.close();
+ subscription=null;
  try{
-  final uri=Uri.parse('$base/ws$path');
-  if(uri.scheme!='https')throw StateError('HTTPS required');
-  final ws=await WebSocket.connect(uri.replace(scheme:'wss').toString()).timeout(const Duration(seconds:30));
-  if(!mounted||disposed||attempt!=generation){await ws.close();return;}
-  socket=ws;ws.pingInterval=const Duration(seconds:30);ws.add(jsonEncode({'token':widget.token,'sync':2}));
-  ws.listen((event){_frames=_frames.then((_)=>receive(event,attempt)).catchError((Object _){});},onDone:()=>reconnect(attempt),onError:(_)=>reconnect(attempt),cancelOnError:true);
+  subscription=widget.outbox.connections.subscribe(chatId,
+    (event){_frames=_frames.then((_)=>receive(event,attempt)).catchError((Object _){});},
+    ()=>reconnect(attempt));
  }catch(_){reconnect(attempt);}
  }
  Future<void> receive(dynamic event,int attempt) async{
@@ -350,7 +351,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   if(frame is Map && frame['type']=='window'){
     if(frame['keys']!=safetyCode){
       setState((){verifiedRoster=null;localPin=null;connected=false;keyError='Изменились ключи. Проверяем устройства…';});
-      generation++;await socket?.close();scheduleReconnect(prepare);return;
+      generation++;subscription?.close();subscription=null;scheduleReconnect(prepare);return;
     }
     rows=frame['upserts'] as List;ids=(frame['ids'] as List).cast<String>();
   }else{
@@ -392,7 +393,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
     if(incoming.isNotEmpty)unawaited(deliver(incoming));
   }
   scheduleExpiry();unawaited(maybeReply(page));widget.outbox.wake();
- }catch(_){if(!disposed&&attempt==generation){await socket?.close();reconnect(attempt);}}
+ }catch(_){if(!disposed&&attempt==generation){subscription?.close();subscription=null;reconnect(attempt);}}
  }
  Future<void> deliver(List<dynamic> ids)async{
    try{await client.post(Uri.parse('$base$path/delivered'),headers:headers,body:jsonEncode({'ids':ids})).timeout(const Duration(seconds:15));}catch(_){}
@@ -615,9 +616,9 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    if(foreground==active)return;
    foreground=active;
    if(active){scheduleExpiry();unawaited(prepare());}
-   else{generation++;retry?.cancel();socket?.close();socket=null;connected=false;persistDraft();}
+   else{generation++;retry?.cancel();subscription?.close();subscription=null;connected=false;persistDraft();}
  }
- @override void dispose(){disposed=true;WidgetsBinding.instance.removeObserver(this);expiry?.cancel();client.close();receipts?.cancel();widget.outbox.removeListener(observeQueue);scroll.dispose();widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ @override void dispose(){disposed=true;WidgetsBinding.instance.removeObserver(this);expiry?.cancel();client.close();receipts?.cancel();widget.outbox.removeListener(observeQueue);scroll.dispose();widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();subscription?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
  Widget messageBubble(Map<String,dynamic> m,ChatLook look){
   final own=m['sender_id']==widget.uid,prefs=widget.prefs;
   final textColor=look.textColor(own,prefs.accent,prefs.bubbleGradient);

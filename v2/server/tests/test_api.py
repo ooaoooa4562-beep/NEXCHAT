@@ -812,3 +812,28 @@ def test_standalone_ai_chat_allowlist_and_consent(api, monkeypatch):
         status_code = 429
     monkeypatch.setattr("requests.post", lambda *a, **kw: Limited())
     assert api.post(path, headers=headers, json=payload).status_code == 429
+
+
+def test_account_socket_multiplex_and_membership(api):
+    _, at = account("muxalice")
+    _, bt = account("muxbob")
+    _, ct = account("muxcarol")
+    for token in (at, bt, ct):
+        device(api, token)
+    ab = api.post("/chats", headers=auth(at), json={"username":"muxbob"}).json()["id"]
+    ac = api.post("/chats", headers=auth(at), json={"username":"muxcarol"}).json()["id"]
+    bc = api.post("/chats", headers=auth(bt), json={"username":"muxcarol"}).json()["id"]
+    with api.websocket_connect("/ws/account") as sock:
+        sock.send_json({"token": at, "sync": 3})
+        assert sock.receive_json() == {"type":"ready"}
+        for sid, chat in [(1, ab), (2, ac), (3, bc)]:
+            sock.send_json({"op":"subscribe", "id":sid, "chat":chat})
+        frames = {frame["subscription"]:frame for frame in (sock.receive_json() for _ in range(3))}
+        for sid, chat in [(1, ab), (2, ac)]:
+            assert frames[sid]["type"] == "window"
+            assert frames[sid]["chat"] == chat and frames[sid]["ids"] == []
+        assert frames[3] == {"type":"error","subscription":3,"status":404}
+        sock.send_json({"op":"unsubscribe","id":1})
+        sock.send_json({"op":"subscribe","id":4,"chat":ab})
+        frame = sock.receive_json()
+        assert frame["subscription"] == 4 and frame["chat"] == ab

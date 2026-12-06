@@ -537,6 +537,112 @@ async def realtime(ws:WebSocket,chat:UUID):
     except (WebSocketDisconnect,asyncio.CancelledError):
         return
 
+# Account-level multiplexed transport. The legacy per-chat endpoint remains
+# available for installed clients. Authorization is rechecked by history()
+# on every snapshot; subscription IDs are local to this socket.
+def authorize_account_socket(token):
+    with db() as conn:
+        uid = identify(conn, token)
+        bound_device(conn, token, uid)
+
+
+@app.websocket("/ws/account")
+async def account_realtime(ws: WebSocket):
+    ip = ws.client.host if ws.client else "unknown"
+    if not allowed(("ws-account", ip), 20, 60):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    tasks = {}
+    write_lock = asyncio.Lock()
+
+    async def emit(frame):
+        async with write_lock:
+            await asyncio.wait_for(ws.send_json(frame), timeout=15)
+
+    async def watch_chat(token, chat, sid):
+        previous = {}
+        previous_order = previous_keys = None
+        try:
+            with chat_events.watch(chat) as wake:
+                while True:
+                    wake.clear()
+                    rows, keys = await asyncio.to_thread(history, token, chat, sync=True, limit=40)
+                    current = {row["id"]: row for row in rows}
+                    order = list(current)
+                    if current != previous or order != previous_order or keys != previous_keys:
+                        await emit({"type": "window", "subscription": sid, "chat": str(chat),
+                                    "keys": keys, "ids": order,
+                                    "upserts": [row for key, row in current.items() if previous.get(key) != row]})
+                        previous, previous_order, previous_keys = current, order, keys
+                    try:
+                        await asyncio.wait_for(wake.wait(), timeout=6)
+                    except asyncio.TimeoutError:
+                        pass
+        except HTTPException as exc:
+            await emit({"type": "error", "subscription": sid, "status": exc.status_code})
+        except (psycopg.Error, PoolTimeout, TooManyRequests):
+            await emit({"type": "error", "subscription": sid, "status": 503})
+
+    async def stop(sid):
+        task = tasks.pop(sid, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        raw = await asyncio.wait_for(ws.receive_text(), timeout=10)
+        if len(raw) > 1024:
+            raise ValueError("Oversized authentication")
+        auth = json.loads(raw)
+        if not isinstance(auth, dict) or auth.get("sync") != 3:
+            raise ValueError("Unsupported protocol")
+        token = auth.get("token")
+        if not isinstance(token, str) or not 0 < len(token) <= 128:
+            raise ValueError("Invalid token")
+        await asyncio.to_thread(authorize_account_socket, token)
+        await emit({"type": "ready"})
+        deadline, count = monotonic() + 60, 0
+        while True:
+            raw = await ws.receive_text()
+            now = monotonic()
+            if now >= deadline:
+                deadline, count = now + 60, 0
+            count += 1
+            if len(raw) > 1024 or count > 120:
+                raise ValueError("Command limit")
+            command = json.loads(raw)
+            if not isinstance(command, dict):
+                raise ValueError("Invalid command")
+            sid = command.get("id")
+            if type(sid) is not int or not 0 < sid < 2**53:
+                raise ValueError("Invalid subscription")
+            if command.get("op") == "unsubscribe":
+                await stop(sid)
+                continue
+            if command.get("op") != "subscribe" or sid in tasks:
+                raise ValueError("Invalid subscription operation")
+            for finished in [key for key, task in tasks.items() if task.done()]:
+                await stop(finished)
+            if len(tasks) >= 4:
+                await emit({"type": "error", "subscription": sid, "status": 429})
+                continue
+            chat = UUID(command.get("chat", ""))
+            tasks[sid] = asyncio.create_task(watch_chat(token, chat, sid))
+    except (psycopg.Error, PoolTimeout, TooManyRequests):
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await ws.close(code=1013)
+    except (HTTPException, asyncio.TimeoutError, ValueError, TypeError, AttributeError):
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await ws.close(code=1008)
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        pass
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+
 import base64, json
 
 def issue_verification(conn, uid, email):
