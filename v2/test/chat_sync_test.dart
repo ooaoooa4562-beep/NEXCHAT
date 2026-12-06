@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -21,6 +22,14 @@ class ReadyChat extends MultiE2ee {
 void main(){
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(()=>FlutterSecureStorage.setMockInitialValues({}));
+  test('Roster fingerprint keeps the wire format used by existing device pins',()async{
+    final multi=MultiE2ee(NexE2ee('alice'),'https://localhost','test');
+    final code=await multi.fingerprint('chat',[
+      {'id':'aa','user_id':'alice','encryption_key':'en1','signing_key':'si1'},
+      {'id':'bb','user_id':'bob','encryption_key':'en2','signing_key':'si2'}
+    ]);
+    expect(code,'36e2412258104aed6785eebea64b9fb708e5ade10a4d8d048114a59630953f0d');
+  });
   test('First-use trust, optional comparison, mandatory secret verification and old ciphertext',()async{
     final a=await makeDevice('a','a1'),b=await makeDevice('b','b1');
     final rows=[await entry(a),await entry(b)];
@@ -34,6 +43,17 @@ void main(){
     expect(await b.establish('regular',expanded,secret:false),false);
     await b.trust('regular',expanded);
     expect(await b.decrypt(old,'regular','a',expanded),'Старая история');
+  });
+  test('Legacy ciphertext reopens with the previously compared peer key',()async{
+    final a=await makeDevice('alice','a1'),b=await makeDevice('bob','b1');
+    final aliceKey=await a.core.publicKey(await a.core.identity());
+    final bobKey=await b.core.publicKey(await b.core.identity());
+    final key=await a.core.chatKey(await a.core.identity(),bobKey,'old-chat');
+    final envelope=await a.core.encrypt('История v1',key,'old-chat','alice');
+    await expectLater(b.core.openLegacy(envelope,'old-chat','alice','alice'),throwsStateError);
+    await b.core.pin('alice',aliceKey);
+    expect(await b.core.openLegacy(envelope,'old-chat','alice','alice'),'История v1');
+    await expectLater(b.core.openLegacy(envelope,'another-chat','alice','alice'),throwsA(anything));
   });
   test('Private cache excludes expiring, unverified, legacy-unknown expiry and other accounts',()async{
     final cache=ChatCache('a','chat');
@@ -54,7 +74,9 @@ void main(){
     final pin=await multi.fingerprint('chat',rows);
     final firstSeen=Completer<void>(),disconnect=Completer<http.Response>();
     final attempts=<String>[];
-    final first=ChatOutbox(multi,transport:MockClient((req)async{
+    final directory=await Directory.systemTemp.createTemp('nexchat-journal-test-');
+    addTearDown(()=>directory.delete(recursive:true));
+    final first=ChatOutbox(multi,directory:directory,transport:MockClient((req)async{
       attempts.add(req.body);firstSeen.complete();return disconnect.future;
     }));
     await first.start();
@@ -64,7 +86,7 @@ void main(){
     expect(first.items.length,2);
     first.dispose();
     disconnect.complete(http.Response('',503));
-    final second=ChatOutbox(multi,transport:MockClient((req)async{
+    final second=ChatOutbox(multi,directory:directory,transport:MockClient((req)async{
       attempts.add(req.body);
       return http.Response(jsonEncode({'id':jsonDecode(req.body)['retry_id']}),201);
     }));

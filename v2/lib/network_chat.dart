@@ -26,6 +26,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
 const base=String.fromEnvironment('API_URL',defaultValue:'https://nexchat-api-wxqg.onrender.com');
@@ -34,7 +35,8 @@ class NetworkHome extends StatefulWidget {
  const NetworkHome({super.key,required this.profile,required this.token,required this.logout,required this.toggle});
  @override State<NetworkHome> createState()=>_NetworkHomeState();
 }
-class _NetworkHomeState extends State<NetworkHome>{
+class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
+ bool foreground=true;
  Stopwatch? openedChat;
  String? chatListResponse; DateTime? premiumChecked;
  List<dynamic> chats=[]; Map<String,dynamic>? selected; String? error; Timer? timer;
@@ -48,10 +50,17 @@ class _NetworkHomeState extends State<NetworkHome>{
  Future<void> registerDevice() async {await multi.register('NEXCHAT / ${Platform.operatingSystem}');}
  Future<void> deviceSettings() async {await Navigator.push(context,MaterialPageRoute(builder:(_)=>DeviceSettings(multi:multi)));if(mounted)setState(()=>selected=null);}
  String folder='Все чаты';
- void preferenceChanged(){if(!mounted)return;timer?.cancel();timer=Timer.periodic(Duration(seconds:prefs.saver?30:10),(_)=>refresh());setState((){});}
+ void preferenceChanged(){if(!mounted)return;timer?.cancel();if(foreground)timer=Timer.periodic(Duration(seconds:prefs.saver?30:10),(_)=>refresh());setState((){});}
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
- @override void initState(){super.initState();e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);outbox=ChatOutbox(multi);unawaited(outbox.start().catchError((Object _){}));registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());billing=PlayBilling(prefs,base,widget.token);unawaited(billing.start());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});refresh();preferenceChanged();}
- @override void dispose(){timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
+ @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);outbox=ChatOutbox(multi);unawaited(outbox.start().catchError((Object _){}));registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());billing=PlayBilling(prefs,base,widget.token);unawaited(billing.start());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});refresh();preferenceChanged();}
+ @override void didChangeAppLifecycleState(AppLifecycleState state){
+   if(state==AppLifecycleState.inactive)return;
+   final active=state==AppLifecycleState.resumed;
+   if(foreground==active)return;
+   foreground=active;preferenceChanged();
+   if(active){unawaited(refresh());outbox.wake();}
+ }
+ @override void dispose(){WidgetsBinding.instance.removeObserver(this);timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
  Future<void> refresh() async {
  if(loading)return;loading=true;
  try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
@@ -60,7 +69,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  String name='';bool secret=false;
  final result=await showDialog<String>(context:context,builder:(c)=>AlertDialog(scrollable:true,title:const Text('Новый чат'),content:StatefulBuilder(builder:(context,update)=>Column(mainAxisSize:MainAxisSize.min,children:[TextField(onChanged:(v)=>name=v,decoration:const InputDecoration(hintText:'@username')),SwitchListTile(title:const Text('Секретный чат'),subtitle:const Text('С обязательной сверкой ключей'),value:secret,onChanged:(v)=>update(()=>secret=v))])),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,name.trim().replaceFirst(RegExp(r'^@'),'')),child:const Text('Открыть'))]));
  if(result==null||result.isEmpty)return;
- try{final r=await chatApiClient.post(Uri.parse('$base/chats'),headers:headers,body:jsonEncode({'username':result,'secret':secret})).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();final data=Map<String,dynamic>.from(jsonDecode(r.body) as Map);if(secret&&data['secret']!=true)throw StateError('Сервер не поддерживает секретные чаты');if(mounted)open({...data,'title':result});unawaited(refresh());}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось создать чат. Проверьте имя пользователя.')));}
+ try{final r=await chatApiClient.post(Uri.parse(secret?'$base/chats/secret':'$base/chats'),headers:headers,body:jsonEncode({'username':result,'secret':secret})).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();final data=Map<String,dynamic>.from(jsonDecode(r.body) as Map);if(secret&&data['secret']!=true)throw StateError('Сервер не поддерживает секретные чаты');if(mounted)open({...data,'title':result});unawaited(refresh());}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось создать чат. Проверьте имя пользователя.')));}
  }
  Future<void> replyToStory(Map<String,dynamic> story) async {
   final matches=chats.where((c)=>c['secret']!=true && c['peer_id'].toString()==story['user_id'].toString()).toList();
@@ -71,7 +80,7 @@ class _NetworkHomeState extends State<NetworkHome>{
  }
  void open(Map<String,dynamic> chat){openedChat=ChatTiming.start();if(MediaQuery.sizeOf(context).width>=720){setState(()=>selected=chat);}else{Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString())));}}
  Future<void> debugReload() async {while(loading){await Future<void>.delayed(const Duration(milliseconds:100));if(!mounted)return;}await refresh();if(error!=null)throw StateError('Refresh failed');}
- Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];chatListResponse=null;selected=null;});await debugReload();}
+ Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];chatListResponse=null;selected=null;});await ChatCache.clearAccount(widget.profile['id'].toString());await debugReload();}
  Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add)));if(updated!=null&&mounted){if(updated['account_removed']==true){await widget.logout();}else{setState(()=>widget.profile.addAll(updated));}}}
  Widget list(){
  final tabs=['Все чаты',...prefs.folders.keys,'Архив'];
@@ -96,7 +105,9 @@ class LiveChat extends StatefulWidget{
  const LiveChat({super.key,required this.outbox,required this.multi,required this.prefs,required this.chat,required this.token,required this.uid,this.embedded=false,this.storyReply,this.opened});
  @override State<LiveChat> createState()=>_LiveChatState();
 }
-class _LiveChatState extends State<LiveChat>{
+class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
+ bool foreground=true;
+ Timer? expiry;
  final input=TextEditingController();
  late final ChatDraft draft;
  late final ChatCache cache;
@@ -143,7 +154,7 @@ class _LiveChatState extends State<LiveChat>{
      final seen=messages.map((r)=>r['id']).toSet();
      final extra=clear.where((r)=>seen.add(r['id'])).toList();
      setState((){older.insertAll(0,extra);messages=[...extra,...messages];hasOlder=rows.length==100;});
-   }catch(_){}finally{loadingOlder=false;}
+   }catch(_){}finally{loadingOlder=false;if(!disposed)scheduleExpiry();}
  }
  HttpClient? transfer;
  double? progress;
@@ -181,6 +192,8 @@ class _LiveChatState extends State<LiveChat>{
  List<Map<String,dynamic>> messages=[];
  WebSocket? socket;
  Timer? retry;
+ int reconnects=0;
+ final jitter=Random();
  bool connected=false,sending=false,preparing=false,disposed=false;
  List<Map<String,dynamic>>? verifiedRoster,candidateRoster;
  String? safetyCode,keyError;
@@ -246,13 +259,13 @@ class _LiveChatState extends State<LiveChat>{
  String get path=>'/chats/$chatId';
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
  void appearanceChanged(){if(mounted&&!disposed)setState((){});}
- @override void initState(){super.initState();ChatTiming.painted('chat_frame',widget.opened);widget.prefs.addListener(appearanceChanged);draft=ChatDraft(widget.uid,chatId);cache=ChatCache(widget.uid,chatId);scroll.addListener(scrollChanged);
+ @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);ChatTiming.painted('chat_frame',widget.opened);widget.prefs.addListener(appearanceChanged);draft=ChatDraft(widget.uid,chatId);cache=ChatCache(widget.uid,chatId);scroll.addListener(scrollChanged);
  widget.outbox.addListener(observeQueue);
  receipts=widget.outbox.acknowledgements.stream.listen((row){if(disposed||row['chat']!=chatId)return;
    if(!messages.any((m)=>m['client_id']==row['id']))setState(()=>accepted[row['id']]=row);});
  restoreDraft();restoreCache();prepare();}
  Future<void> prepare() async {
- if(preparing||disposed)return;
+ if(preparing||disposed||!foreground)return;
  setState((){preparing=true;keyError=null;verifiedRoster=null;candidateRoster=null;safetyCode=null;connected=false;});
  replyBaseline=false;generation++;retry?.cancel();final old=socket;socket=null;
  try{
@@ -271,14 +284,33 @@ class _LiveChatState extends State<LiveChat>{
   setState((){candidateRoster=roster;safetyCode=fingerprint;verifiedRoster=trusted?roster:null;localPin=trusted?fingerprint:null;
     if(!trusted){messages=[];older.clear();decoded.clear();wire.clear();window=[];keyError=previous==null?'Сверьте код секретного чата с собеседником.':'Состав устройств изменился. Перед отправкой сверьте новый код с собеседником.';}});
   if(!trusted && !secret){await cache.save(fingerprint,[]);}
-  if(trusted && !disposed){widget.outbox.wake();unawaited(connect());}
+  if(trusted && !disposed){widget.outbox.rememberRoster(chatId,roster);widget.outbox.wake();unawaited(connect());}
  }catch(e){if(mounted&&!disposed){
     accessDenied=e is DeviceAccessException && [401,403,404].contains(e.status);
     setState((){keyError=e.toString();if(accessDenied){localPin=null;messages=[];older.clear();decoded.clear();wire.clear();}});
     if(accessDenied){unawaited(cache.save('',[]).catchError((Object _){}));}
+    if(!accessDenied && !secret && widget.chat['peer_id']!=null && verifiedRoster==null && messages.isEmpty){
+      unawaited(restoreLegacy(generation));
+    }
     retry?.cancel();if(!accessDenied)retry=Timer(const Duration(seconds:6),prepare);
  }}
  finally{if(mounted&&!disposed)setState(()=>preparing=false);}
+ }
+ Future<void> restoreLegacy(int attempt) async {
+   try{
+     final peer=widget.chat['peer_id'].toString();
+     if(await widget.multi.core.pinned(peer)==null)return;
+     final result=await client.get(Uri.parse('$base$path/messages'),headers:headers).timeout(const Duration(seconds:15));
+     if(result.statusCode!=200)return;
+     final rows=(jsonDecode(result.body) as List).where((r){
+       if(r['body'] is! String || r['encryption_version']==2)return false;
+       try{return (jsonDecode(r['body']) as Map)['v']==1;}catch(_){return false;}
+     }).toList();
+     final legacy=await decodePage(rows,[]);
+     if(!disposed && generation==attempt && verifiedRoster==null && !accessDenied){
+       setState(()=>messages=legacy.where((r)=>r['legacy']==true).toList());
+     }
+   }catch(_){}
  }
  Future<void> verify() async{
  if(preparing||disposed||candidateRoster==null||safetyCode==null)return;
@@ -297,7 +329,7 @@ class _LiveChatState extends State<LiveChat>{
  catch(e){if(mounted&&!disposed)setState(()=>keyError=e.toString());}
  }
  Future<void> connect() async{
- if(disposed||verifiedRoster==null)return;
+ if(disposed||!foreground||verifiedRoster==null)return;
  final attempt=++generation;
  try{
   final uri=Uri.parse('$base/ws$path');
@@ -316,7 +348,10 @@ class _LiveChatState extends State<LiveChat>{
   final List rows;
   final List<String> ids;
   if(frame is Map && frame['type']=='window'){
-    if(frame['keys']!=safetyCode){await prepare();return;}
+    if(frame['keys']!=safetyCode){
+      setState((){verifiedRoster=null;localPin=null;connected=false;keyError='Изменились ключи. Проверяем устройства…';});
+      generation++;await socket?.close();scheduleReconnect(prepare);return;
+    }
     rows=frame['upserts'] as List;ids=(frame['ids'] as List).cast<String>();
   }else{
     rows=frame as List;ids=rows.map((r)=>r['id'] as String).toList();
@@ -340,8 +375,13 @@ class _LiveChatState extends State<LiveChat>{
     if(window.first!=ids.first){older.clear();}
   }
   wire.removeWhere((id,_)=>!live.contains(id));decoded.removeWhere((id,_)=>!live.contains(id));
-  window=ids;
-  final page=ids.map((id)=>decoded[id]).whereType<ChatRow>().toList();
+  window=ids;reconnects=0;
+  final seen=<String>{};
+  final page=ids.map((id)=>decoded[id]).whereType<ChatRow>().map((row){
+    final id=row['client_id'] as String?;
+    if(id!=null && !seen.add(id))return <String,dynamic>{...row,'client_id':null,'file':null,'verified':false,'body':'Повтор зашифрованного сообщения'};
+    return row;
+  }).toList();
   final sent=page.map((m)=>m['client_id']).toSet();
   final pendingBefore=widget.outbox.items.where((m)=>m['chat']==chatId && sent.contains(m['id'])).toList();
   for(final item in pendingBefore){if(item['error']!=null){unawaited(widget.outbox.change((list)=>list.removeWhere((r)=>r['id']==item['id'])));}}
@@ -351,7 +391,7 @@ class _LiveChatState extends State<LiveChat>{
     final incoming=page.where((m)=>m['sender_id']!=widget.uid && m['verified']==true && m['delivered']==false).map((m)=>m['id']).toList();
     if(incoming.isNotEmpty)unawaited(deliver(incoming));
   }
-  unawaited(maybeReply(page));widget.outbox.wake();
+  scheduleExpiry();unawaited(maybeReply(page));widget.outbox.wake();
  }catch(_){if(!disposed&&attempt==generation){await socket?.close();reconnect(attempt);}}
  }
  Future<void> deliver(List<dynamic> ids)async{
@@ -359,6 +399,8 @@ class _LiveChatState extends State<LiveChat>{
  }
  Future<List<Map<String,dynamic>>> decodePage(List rows,List<Map<String,dynamic>> roster) async {
  final clear=<Map<String,dynamic>>[];
+ Future<Future<String> Function(String,String)>? opener;
+ final peer=widget.chat['peer_id']?.toString()??roster.where((d)=>d['user_id']!=widget.uid).firstOrNull?['user_id']?.toString();
  final nonces=<String>{};
  for(final item in rows){
   final m=Map<String,dynamic>.from(item as Map);
@@ -371,11 +413,19 @@ class _LiveChatState extends State<LiveChat>{
     else {
       final envelope=m['body'] as String;
       final outer=jsonDecode(envelope) as Map;
-      if(outer['v']!=2){label='Сообщение предыдущей версии E2EE';}
+      if(outer['v']==1 && m['encryption_version']!=2 && !secret && peer!=null){
+        label='Сообщение E2EE v1 · нужен ранее сверенный ключ';
+        final nonce='v1:${outer['n']}';
+        if(nonces.add(nonce)){
+          label=await widget.multi.core.openLegacy(envelope,chatId,peer,sender);
+          m['legacy']=true;
+        }
+      }else if(outer['v']!=2){label='Сообщение предыдущей версии E2EE';}
       else{
         final id=(jsonDecode(outer['payload'] as String) as Map)['id'] as String;
         if(!nonces.contains(id)){
-          final clear=await widget.multi.decrypt(envelope,chatId,sender,roster);
+          opener??=widget.multi.pageDecryptor(chatId,roster);
+          final clear=await (await opener)(envelope,sender);
           if(m['has_attachment']==true){
             file=PrivateAttachment.parse(clear);
             label=file.name;
@@ -524,8 +574,15 @@ class _LiveChatState extends State<LiveChat>{
    }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось изменить сообщение')));}
  }
  void reconnect(int attempt){
- if(!mounted||disposed||attempt!=generation||verifiedRoster==null)return;
- setState(()=>connected=false);retry?.cancel();retry=Timer(const Duration(seconds:5),connect);
+ if(!mounted||disposed||!foreground||attempt!=generation||verifiedRoster==null)return;
+ setState(()=>connected=false);scheduleReconnect(connect);
+ }
+ void scheduleReconnect(Future<void> Function() action){
+   retry?.cancel();
+   if(disposed||!foreground)return;
+   final delay=500*(1<<reconnects.clamp(0,6));
+   reconnects=(reconnects+1).clamp(0,6);
+   retry=Timer(Duration(milliseconds:delay+jitter.nextInt(delay~/2+1)),action);
  }
  Future<void> send() async{
  final original=input.text,body=original.trim(),pin=localPin;
@@ -538,7 +595,29 @@ class _LiveChatState extends State<LiveChat>{
  }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось сохранить сообщение в очереди')));}
  finally{persisting=false;}
  }
- @override void dispose(){disposed=true;client.close();receipts?.cancel();widget.outbox.removeListener(observeQueue);scroll.dispose();widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ void scheduleExpiry(){
+   expiry?.cancel();
+   final now=DateTime.now().toUtc();
+   final times=messages.map((r)=>DateTime.tryParse(r['expires_at']?.toString()??'')).whereType<DateTime>();
+   if(times.isEmpty)return;
+   final first=times.reduce((a,b)=>a.isBefore(b)?a:b);
+   expiry=Timer(first.isBefore(now)?Duration.zero:first.difference(now),(){
+     if(disposed)return;
+     final instant=DateTime.now().toUtc();
+     bool expired(ChatRow row){final t=DateTime.tryParse(row['expires_at']?.toString()??'');return t!=null&&!t.isAfter(instant);}
+     setState((){messages.removeWhere(expired);older.removeWhere(expired);decoded.removeWhere((_,r)=>expired(r));});
+     scheduleExpiry();
+   });
+ }
+ @override void didChangeAppLifecycleState(AppLifecycleState state){
+   if(state==AppLifecycleState.inactive || disposed)return;
+   final active=state==AppLifecycleState.resumed;
+   if(foreground==active)return;
+   foreground=active;
+   if(active){scheduleExpiry();unawaited(prepare());}
+   else{generation++;retry?.cancel();socket?.close();socket=null;connected=false;persistDraft();}
+ }
+ @override void dispose(){disposed=true;WidgetsBinding.instance.removeObserver(this);expiry?.cancel();client.close();receipts?.cancel();widget.outbox.removeListener(observeQueue);scroll.dispose();widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();socket?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
  Widget messageBubble(Map<String,dynamic> m,ChatLook look){
   final own=m['sender_id']==widget.uid,prefs=widget.prefs;
   final textColor=look.textColor(own,prefs.accent,prefs.bubbleGradient);
@@ -546,6 +625,7 @@ class _LiveChatState extends State<LiveChat>{
   final label=m['file']==null?m['body'].toString():isRecordedVoice((m['file'] as PrivateAttachment).name)?'🎙 Голосовое сообщение · Воспроизвести':isRecordedVideo((m['file'] as PrivateAttachment).name)?'🎥 Видеосообщение · Открыть':'📎 ${m["body"]} · Скачать';
   return GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:m['local']==true?null:()=>messageMenu(m),onSecondaryTap:m['local']==true?null:()=>messageMenu(m),child:Align(alignment:own?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:EdgeInsets.all(look.spacing),padding:EdgeInsets.all(prefs.compact?8:12),decoration:BoxDecoration(color:look.bubble(own,prefs.accent),gradient:own?look.gradient(prefs.accent,prefs.bubbleGradient):null,borderRadius:BorderRadius.circular(look.radius??prefs.radius)),child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.end,children:[
     NexLinkText(label,account:widget.uid,style:TextStyle(color:textColor,fontSize:look.fontSize??prefs.size,fontFamily:look.family,fontWeight:prefs.bold?FontWeight.bold:FontWeight.normal)),
+    if(m['legacy']==true)Text('Архив E2EE v1',style:TextStyle(color:textColor,fontSize:11)),
     if(own && m['status']!=null)Text(m['status'] as String,style:TextStyle(color:textColor,fontSize:11)),
     if(m['error']!=null)TextButton(onPressed:verifiedRoster==null?null:()=>widget.outbox.retryItem(m['id'],localPin!),child:const Text('Повторить')),
     if(look.timestamps&&time!=null)Padding(padding:const EdgeInsets.only(top:3),child:Text(MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time)),style:TextStyle(color:textColor,fontSize:11))),
@@ -605,7 +685,7 @@ class _LiveChatState extends State<LiveChat>{
  );
  final Widget body;
  final blocked=accessDenied || verifiedRoster==null && (secret || candidateRoster!=null);
- final pending=<ChatRow>[...widget.outbox.items.where((i)=>i['chat']==chatId),...accepted.values];
+ final pending=<String,ChatRow>{for(final r in widget.outbox.items.where((i)=>i['chat']==chatId))r['id']:r,...accepted}.values;
  final received=messages.map((r)=>r['client_id']).toSet();
  final local=pending.where((r)=>!received.contains(r['id'])).map((r)=><String,dynamic>{...r,'local':true,'sender_id':widget.uid,
    'status':r['error']??(r['server_id']==null?'В очереди':'Отправлено')}).toList();

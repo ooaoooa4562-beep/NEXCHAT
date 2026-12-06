@@ -29,15 +29,27 @@ class NexE2ee {
   }
   Future<String> publicKey(SimpleKeyPair pair) async =>
       base64Encode((await pair.extractPublicKey()).bytes);
+  final _shared = Expando<Map<String,SecretKey>>('device shared secrets');
   Future<SecretKey> chatKey(SimpleKeyPair own, String verifiedPeerKey, String chatId) async {
-    final peer = base64Decode(verifiedPeerKey);
-    if (peer.length != 32) throw FormatException('Invalid peer key');
-    final shared = await _exchange.sharedSecretKey(keyPair: own,
-      remotePublicKey: SimplePublicKey(peer, type: KeyPairType.x25519));
-    final bytes = await shared.extractBytes();
-    if (bytes.every((b) => b == 0)) throw StateError('Invalid shared secret');
-    return _kdf.deriveKey(secretKey: SecretKey(bytes),
+    final cache=_shared[own]??=<String,SecretKey>{};
+    var shared=cache[verifiedPeerKey];
+    if(shared==null){
+      final peer=base64Decode(verifiedPeerKey);
+      if(peer.length!=32)throw const FormatException('Invalid peer key');
+      shared=await _exchange.sharedSecretKey(keyPair:own,
+        remotePublicKey:SimplePublicKey(peer,type:KeyPairType.x25519));
+      if((await shared.extractBytes()).every((b)=>b==0))throw StateError('Invalid shared secret');
+      if(cache.length>=24)cache.remove(cache.keys.first);
+      cache[verifiedPeerKey]=shared;
+    }
+    return _kdf.deriveKey(secretKey:shared,
       nonce: utf8.encode(chatId), info: utf8.encode('NEXCHAT/E2EE/v1'));
+  }
+  Future<String> openLegacy(String envelope,String chat,String peerId,String sender) async {
+    if(sender!=userId && sender!=peerId)throw StateError('Unknown legacy sender');
+    final key=await pinned(peerId);
+    if(key==null)throw StateError('Previously verified legacy key unavailable');
+    return decrypt(envelope,await chatKey(await identity(),key,chat),chat,sender);
   }
   Future<String> fingerprint(String chatId,String peerId,String ownKey,String peerKey) async {
     final entries = [ [userId,ownKey], [peerId,peerKey] ]..sort((a,b)=>a[0].compareTo(b[0]));

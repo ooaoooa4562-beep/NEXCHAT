@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'multi_e2ee.dart';
+import 'outbox_journal.dart';
 import 'secure_store.dart';
 
 typedef ChatRow = Map<String,dynamic>;
@@ -11,9 +13,17 @@ typedef ChatRow = Map<String,dynamic>;
 /// A single writer per authenticated account. The exact signed envelope is
 /// committed before POST, so a lost response can be retried byte-for-byte.
 class ChatOutbox extends ChangeNotifier {
-  ChatOutbox(this.multi,{http.Client? transport}):client=transport??http.Client();
+  ChatOutbox(this.multi,{http.Client? transport,this.directory}):client=transport??http.Client();
   final http.Client client;
   final MultiE2ee multi;
+  final Directory? directory;
+  late OutboxJournal journal;
+  Future<void>? _ready;
+  final _recent=<String,({List<ChatRow> rows,DateTime time})>{};
+  void rememberRoster(String chat,List<ChatRow> rows) {
+    if(_recent.length>=8)_recent.remove(_recent.keys.first);
+    _recent[chat]=(rows:rows,time:DateTime.now());
+  }
   static const store = SecureStore();
   static Future<void> _writes = Future.value();
   String get _key => 'nexchat.outbox.v1.${multi.uid}';
@@ -24,21 +34,36 @@ class ChatOutbox extends ChangeNotifier {
   int failures=0;
   Future<void> change(void Function(List<ChatRow>) mutate) {
     final task = _writes.then((_) async {
-      final raw=await store.read(key:_key);
-      final next=raw==null?<ChatRow>[]:(jsonDecode(raw) as List).cast<ChatRow>();
+      await _initialize();
+      final previous={for(final item in items)item['id']:item};
+      final next=items.map((r)=>ChatRow.from(r)).toList();
       mutate(next);
-      if(next.isEmpty){await store.delete(key:_key);}else{await store.write(key:_key,value:jsonEncode(next));}
+      final ids=next.map((r)=>r['id']).toSet();
+      await journal.commit(next.where((r)=>!mapEquals(previous[r['id']],r)).toList(),
+          previous.keys.where((id)=>!ids.contains(id)).cast<String>().toList());
       items=next;
       if(!stopped)notifyListeners();
     });
     _writes=task.catchError((Object _){});
     return task;
   }
+  Future<void> _initialize()=>_ready??=_open().catchError((Object e){_ready=null;throw e;});
+  Future<void> _open()async{
+    journal=await OutboxJournal.open(multi.core,directory:directory);
+    items=await journal.load();
+    final legacy=await store.read(key:_key);
+    if(legacy!=null){
+      final ids=items.map((r)=>r['id']).toSet();
+      final missing=(jsonDecode(legacy) as List).cast<ChatRow>().where((r)=>ids.add(r['id'])).toList();
+      await journal.commit(missing,[]);
+      items.addAll(missing);
+      await store.delete(key:_key);
+    }
+  }
   Future<void> start() async {
     await _writes;
-    final raw=await store.read(key:_key);
+    await _initialize();
     if(stopped)return;
-    if(raw!=null)items=(jsonDecode(raw) as List).cast<ChatRow>();
     notifyListeners();
     wake();
   }
@@ -67,7 +92,8 @@ class ChatOutbox extends ChangeNotifier {
         var envelope=item['envelope'] as String?;
         if(envelope==null){
           if(multi.device?['state']!='active')await multi.register('NEXCHAT');
-          final rows=rosters[chat]??=await multi.roster(chat);
+          final known=_recent[chat];
+          final rows=rosters[chat]??=(known!=null&&DateTime.now().difference(known.time)<const Duration(seconds:30))?known.rows:await multi.roster(chat);
           if(item['pin']!=await multi.fingerprint(chat,rows)||!await multi.trusted(chat,rows)){
             await update(id,{'error':'Изменились ключи. Проверьте устройства.'});continue;
           }
@@ -109,21 +135,41 @@ class ChatOutbox extends ChangeNotifier {
 }
 
 class ChatCache {
-  ChatCache(String uid,String chat):key='nexchat.history.cache.v1.$uid.$chat';
-  final String key;
+  ChatCache(this.uid,this.chat);
+  final String uid,chat;
+  String get key=>'nexchat.history.cache.v1.$uid.$chat';
   static const store=SecureStore();
+  static Future<void> _writes=Future.value();
+  static Future<void> serialize(Future<void> Function() body){
+    final task=_writes.then((_)=>body());_writes=task.catchError((Object _){});return task;
+  }
+  static String _index(String uid)=>'nexchat.history.recent.v1.$uid';
+  static Future<void> clearAccount(String uid)=>serialize(()async{
+    await store.deletePrefix('nexchat.history.cache.v1.$uid.');
+    await store.delete(key:_index(uid));
+  });
   Future<List<ChatRow>> load(String pin) async{
+    await _writes;
     final raw=await store.read(key:key);
     if(raw==null)return [];
     final data=jsonDecode(raw) as Map;
     if(data['pin']!=pin)return [];
     return (data['rows'] as List).cast<ChatRow>();
   }
-  Future<void> save(String pin,List<ChatRow> rows) async{
-    // Only verified, non-expiring text can be displayed offline. Older servers
-    // omit expiry metadata and are deliberately excluded from the disk cache.
+  Future<void> save(String pin,List<ChatRow> rows) {
     final recent=rows.reversed.take(24).where((r)=>r['verified']==true && r['file']==null &&
       r.containsKey('expires_at') && r['expires_at']==null).toList().reversed.toList();
-    await store.write(key:key,value:jsonEncode({'pin':pin,'rows':recent}));
+    return serialize(()async{
+      final raw=await store.read(key:_index(uid));
+      final chats=raw==null?<String>[]:(jsonDecode(raw) as List).cast<String>();
+      if(recent.isEmpty){
+        await store.delete(key:key);chats.remove(chat);
+      }else{
+        chats.remove(chat);chats.add(chat);
+        while(chats.length>8){await store.delete(key:'nexchat.history.cache.v1.$uid.${chats.removeAt(0)}');}
+        await store.write(key:key,value:jsonEncode({'pin':pin,'rows':recent}));
+      }
+      await store.write(key:_index(uid),value:jsonEncode(chats));
+    });
   }
 }

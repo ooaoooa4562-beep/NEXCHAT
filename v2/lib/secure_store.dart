@@ -18,6 +18,12 @@ class SecureStore {
   Future<void> write({required String key, required String value}) =>
       _run(() => _backend.write(key: key, value: value));
 
+  Future<void> deletePrefix(String prefix) => _run(() async {
+    for(final key in (await _backend.readAll()).keys.where((key)=>key.startsWith(prefix))){
+      await _backend.delete(key:key);
+    }
+  });
+
   Future<void> delete({required String key}) =>
       _run(() => _backend.delete(key: key));
 }

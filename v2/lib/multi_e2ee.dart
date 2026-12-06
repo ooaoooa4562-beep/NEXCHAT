@@ -77,9 +77,9 @@ class MultiE2ee {
  // always wins, including pins written by versions that required comparison.
  final _negotiating = <String,Future<bool>>{};
  Future<bool> establish(String chat,List<Map<String,dynamic>> rows,{required bool secret}) async {
-   final previous=_negotiating[chat];
-   if(previous!=null)await previous;
-   final operation=_establish(chat,rows,secret);
+   final previous=_negotiating[chat]??Future.value(false);
+   final operation=previous.then((_)=>_establish(chat,rows,secret),
+     onError:(Object _,StackTrace __)=>_establish(chat,rows,secret));
    _negotiating[chat]=operation;
    try{return await operation;}finally{if(identical(_negotiating[chat],operation))_negotiating.remove(chat);}
  }
@@ -131,12 +131,18 @@ class MultiE2ee {
   return jsonEncode({'v':2,'payload':payload,'sig':await sign(['NEXCHAT/message/v2',chat,payload])});
  }
  Future<String> decrypt(String envelope,String chat,String senderUser,List<Map<String,dynamic>> rows) async{
+  final open=await pageDecryptor(chat,rows);
+  return open(envelope,senderUser);
+ }
+ Future<Future<String> Function(String,String)> pageDecryptor(String chat,List<Map<String,dynamic>> rows) async{
   if(!await trusted(chat,rows))throw StateError('Состав устройств не подтверждён');
+  final past=await remembered(chat);
+  final recipient=device!['id'] as String;
+  return (String envelope,String senderUser) async {
   final outer=jsonDecode(envelope) as Map;
   if(outer['v']!=2)throw StateError('Предыдущая версия шифрования');
   final payload=outer['payload'] as String,p=jsonDecode(payload) as Map;
-  final sender=p['sender'] as String,recipient=device!['id'] as String,id=p['id'] as String;
-  final past=await remembered(chat);
+  final sender=p['sender'] as String,id=p['id'] as String;
   final d=past[sender] as Map?;
   if(d==null||d['user_id']!=senderUser)throw StateError('Неизвестный ключ отправителя');
   final ok=await _ed.verify(utf8.encode(jsonEncode(['NEXCHAT/message/v2',chat,payload])),signature:Signature(base64Decode(outer['sig'] as String),publicKey:SimplePublicKey(base64Decode(d['signing_key'] as String),type:KeyPairType.ed25519)));
@@ -146,5 +152,6 @@ class MultiE2ee {
   final context=scope(chat,id,sender,recipient);
   final key=await core.chatKey(await core.identity(),d['encryption_key'] as String,context);
   return core.decrypt(box,key,context,senderUser);
+  };
  }
 }
