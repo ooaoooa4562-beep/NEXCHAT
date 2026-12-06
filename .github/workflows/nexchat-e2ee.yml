@@ -203,12 +203,13 @@ jobs:
           import os, psycopg, json
           with psycopg.connect(os.environ['DATABASE_URL']) as c:
               rows=c.execute("SELECT body FROM messages ORDER BY created_at").fetchall()
-              assert len(rows)==3, len(rows)
+              assert len(rows)==5, len(rows)
               for (body,) in rows:
                   assert 'QA encrypted' not in body
                   assert json.loads(body)['v']==2
+              assert c.execute("SELECT count(*) FROM message_attachments").fetchone()[0]==2
               assert c.execute("SELECT count(*) FROM message_preferences WHERE saved").fetchone()[0]==1
-          print("QA: three ciphertext rows in ordinary and secret chats and persisted favorite verified")
+          print("QA: five ciphertext rows, two encrypted attachments and persisted favorite verified")
           PY
       - uses: actions/upload-artifact@v4
         if: always()

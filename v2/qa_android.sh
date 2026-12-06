@@ -22,6 +22,17 @@ adb shell am force-stop com.nexchat.nexchat
 # The isolated QA build uses the runner's debug signing key, which differs
 # from the downloaded artifact. Remove only the disposable emulator install.
 adb uninstall com.nexchat.nexchat | tee qa-report/isolated-reinstall.txt
+# Grant the virtual microphone only to the disposable QA install once Flutter
+# installs it. Android's production runtime permission dialog stays enabled.
+(
+  for attempt in $(seq 1 300); do
+    if adb shell pm path com.nexchat.nexchat | grep -q package:; then
+      adb shell pm grant com.nexchat.nexchat android.permission.RECORD_AUDIO && exit 0
+    fi
+    sleep 2
+  done
+  exit 1
+) >qa-report/microphone-permission.txt 2>&1 &
 # A separate test build connects only to the isolated local TLS server.
 # The CA override lives exclusively inside integration_test, not production code.
 flutter test integration_test/chat_roundtrip_test.dart -d emulator-5554 \

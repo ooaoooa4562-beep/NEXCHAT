@@ -1,6 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/scheduler.dart';
+import 'dart:typed_data';
+import 'package:http/http.dart' as http;
+import 'package:nexchat/attachments.dart';
+import 'package:nexchat/e2ee.dart';
+import 'package:nexchat/multi_e2ee.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -66,6 +71,38 @@ void main(){
    await waitFor(find.text(value));
    await waitFor(find.text('Отправлено'));
   }
+  final document=Uint8List.fromList(utf8.encode('QA private document payload'));
+  Future<void> documentRoundtrip({required bool send})async{
+   final token=(await const SecureStore().read(key:'nexchat.auth.session.v1'))!;
+   final headers={'Authorization':'Bearer $token'};
+   final me=jsonDecode((await http.get(Uri.parse('$url/auth/me'),headers:headers)).body);
+   final chats=jsonDecode((await http.get(Uri.parse('$url/chats'),headers:headers)).body) as List;
+   final chat=chats.singleWhere((c)=>c['secret']==false)['id'] as String;
+   final multi=MultiE2ee(NexE2ee(me['id'] as String),url,token);
+   await multi.register('NEXCHAT / android');
+   final roster=await multi.roster(chat);
+   expect(await multi.trusted(chat,roster),isTrue);
+   final path='$url/chats/$chat';
+   if(send){
+     final sealed=await PrivateAttachment.seal('roundtrip.txt',document,chat);
+     final envelope=await multi.encrypt(await sealed.file.descriptor(),chat,roster);
+     final client=HttpClient();
+     try{await uploadEncryptedFile(client,Uri.parse('$path/attachments'),token,envelope,sealed.ciphertext,(_){});}
+     finally{client.close(force:true);}
+   }else{
+     final rows=jsonDecode((await http.get(Uri.parse('$path/messages'),headers:headers)).body) as List;
+     var found=false;
+     for(final row in rows.where((r)=>r['has_attachment']==true)){
+       final descriptor=await multi.decrypt(row['body'],chat,row['sender_id'],roster);
+       final file=PrivateAttachment.parse(descriptor);
+       if(file.name!='roundtrip.txt')continue;
+       final bytes=await http.get(Uri.parse('$path/messages/${row['id']}/attachment'),headers:headers);
+       expect(bytes.statusCode,200);
+       expect(await file.open(bytes.bodyBytes,chat),orderedEquals(document));found=true;
+     }
+     expect(found,isTrue);
+   }
+  }
   Future<void> back()async{
    await tap(find.byTooltip('Back').evaluate().isNotEmpty?find.byTooltip('Back'):find.byType(BackButton));
    await waitFor(find.text('Все чаты'));
@@ -92,10 +129,23 @@ void main(){
   await tap(find.text('Открыть'));
   await send('QA encrypted hello from Alice');
   final a=await verify();
+  await documentRoundtrip(send:true);
+  await tap(find.byTooltip('Прикрепить файл'));
+  await tap(find.text('Голосовое сообщение'));
+  await tap(find.text('Начать запись'));
+  await waitFor(find.text('Остановить'));
+  await tester.runAsync(()=>Future<void>.delayed(const Duration(seconds:2)));
+  await tap(find.text('Остановить'));
+  await tap(find.text('Отправить зашифрованное сообщение'));
+  const voice='🎙 Голосовое сообщение · Воспроизвести';
+  await waitFor(find.text(voice));
   await back();await logout();
   await login('qa_bob');
   await tap(find.text('qa_alice'));
   await waitFor(find.text('QA encrypted hello from Alice'));
+  await documentRoundtrip(send:false);
+  await tap(find.text(voice));await tap(find.byIcon(Icons.play_arrow));await waitFor(find.byIcon(Icons.pause));
+  await tap(find.text('Закрыть'));
   final b=await verify();
   expect(a,b,reason:'Both accounts must see identical roster fingerprint');
   await send('QA encrypted reply from Bob');
