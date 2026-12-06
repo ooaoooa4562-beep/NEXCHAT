@@ -255,6 +255,11 @@ def direct(data:Direct, credentials=Depends(bearer)):
         chat=conn.execute("INSERT INTO chats(secret) VALUES (%s) RETURNING id",(data.secret,)).fetchone()[0]
         conn.execute("INSERT INTO chat_members(chat_id,user_id) VALUES (%s,%s),(%s,%s)",(chat,uid,chat,other))
         return {"id":str(chat),"secret":data.secret,"peer_id":str(other)}
+@app.post("/chats/secret")
+def secret_direct(data:Direct, credentials=Depends(bearer)):
+    # A dedicated URL also makes an older backend reject this operation.
+    return direct(data.model_copy(update={"secret":True}),credentials)
+
 @app.get("/chats")
 def chats(credentials=Depends(bearer)):
     with db() as conn:
@@ -289,6 +294,7 @@ def history(token, chat, before=None, saved=False, pinned=False, sync=False, lim
             rows = cur.execute("""
                 SELECT m.id, m.sender_id, m.created_at, m.pinned, m.expires_at,
                        m.delivered_at IS NOT NULL AS delivered,
+                       CASE WHEN m.e2ee_message_id IS NOT NULL THEN 2 WHEN m.e2ee_nonce IS NOT NULL THEN 1 END AS encryption_version,
                        EXISTS(SELECT 1 FROM message_attachments a WHERE a.message_id=m.id) AS has_attachment,
                        coalesce(p.saved, false) AS saved,
                        CASE WHEN m.e2ee_nonce IS NOT NULL OR m.e2ee_message_id IS NOT NULL
@@ -307,7 +313,7 @@ def history(token, chat, before=None, saved=False, pinned=False, sync=False, lim
             if sync:
                 devices = active_roster(conn,chat)
                 roster = [[str(d["id"]),str(d["user_id"]),d["encryption_key"],d["signing_key"]] for d in devices]
-                fingerprint = digest(json.dumps(["NEXCHAT/roster/v2",str(chat),roster],separators=(",",":")))
+                fingerprint = digest(json.dumps(["NEXCHAT/roster/v2",str(chat),*roster],separators=(",",":")))
                 return page, fingerprint
             return page
 

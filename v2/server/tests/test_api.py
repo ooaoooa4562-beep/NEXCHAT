@@ -694,7 +694,7 @@ def test_ordinary_and_secret_chats_keep_distinct_history(api):
     device(api, at)
     a = auth(at)
     ordinary = api.post("/chats",headers=a,json={"username":"bravo"}).json()
-    secret = api.post("/chats",headers=a,json={"username":"bravo","secret":True}).json()
+    secret = api.post("/chats/secret",headers=a,json={"username":"bravo"}).json()
     assert ordinary["id"] != secret["id"]
     assert not ordinary["secret"] and secret["secret"]
     assert api.post("/chats",headers=auth(bt),json={"username":"alpha","secret":True}).json()["id"] == secret["id"]
@@ -717,7 +717,10 @@ def test_delta_sync_delivery_and_idempotent_retransmission(api):
     with api.websocket_connect(f"/ws/chats/{chat}") as sock:
         sock.send_json({"token":bt,"sync":2})
         initial=sock.receive_json()
-        assert initial["ids"]==[] and len(initial["keys"])==64
+        assert initial["ids"]==[]
+        entries=api.get(f"/chats/{chat}/devices",headers=b).json()
+        client_form=["NEXCHAT/roster/v2",chat,*[[d[k] for k in ("id","user_id","encryption_key","signing_key")] for d in entries]]
+        assert initial["keys"]==main.digest(main.canonical(client_form))
         posted=api.post(path,headers=a,json=body)
         assert posted.status_code==201
         mid=posted.json()["id"]
