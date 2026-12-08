@@ -1,3 +1,4 @@
+from anyio import CancelScope
 import media_parts
 from typing import Literal
 import play_billing
@@ -803,9 +804,12 @@ async def account_realtime(ws: WebSocket):
     except (WebSocketDisconnect, asyncio.CancelledError):
         pass
     finally:
-        for task in tasks.values():
-            task.cancel()
-        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        # A disconnect can cancel this ASGI scope during subscription cleanup.
+        # Drain the cancelled children before their per-chat watchers go away.
+        with CancelScope(shield=True):
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
 import base64, json
