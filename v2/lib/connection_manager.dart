@@ -17,9 +17,9 @@ class ConnectionManager {
   void resume() { _suspended = false; }
 
   ChatSubscription subscribe(String chat, void Function(String) onFrame,
-      void Function() onLost) {
+      void Function() onLost, {String? resumeKeys, Map<String,String> versions = const {}}) {
     if (_disposed) throw StateError('Connection manager closed');
-    final sub = ChatSubscription._(this, ++_next, chat, onFrame, onLost);
+    final sub = ChatSubscription._(this, ++_next, chat, onFrame, onLost, resumeKeys, Map<String,String>.of(versions));
     _subscriptions[sub.id] = sub;
     if (_socket != null) {
       _sendSubscription(sub);
@@ -31,6 +31,8 @@ class ConnectionManager {
 
   void _sendSubscription(ChatSubscription sub) => _send({
     'op': 'subscribe', 'id': sub.id, 'chat': sub.chat,
+    if (sub.resumeKeys != null && sub.versions.isNotEmpty)
+      'resume': {'keys': sub.resumeKeys!, 'versions': sub.versions},
   });
 
   void _send(Map<String, Object> data) {
@@ -135,7 +137,9 @@ class ConnectionManager {
 }
 
 class ChatSubscription {
-  ChatSubscription._(this._manager, this.id, this.chat, this.onFrame, this.onLost);
+  ChatSubscription._(this._manager, this.id, this.chat, this.onFrame, this.onLost, this.resumeKeys, this.versions);
+  final String? resumeKeys;
+  final Map<String,String> versions;
   final ConnectionManager _manager;
   final int id;
   final String chat;

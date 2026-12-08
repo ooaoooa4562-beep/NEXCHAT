@@ -837,3 +837,57 @@ def test_account_socket_multiplex_and_membership(api):
         sock.send_json({"op":"subscribe","id":4,"chat":ab})
         frame = sock.receive_json()
         assert frame["subscription"] == 4 and frame["chat"] == ab
+
+
+def test_account_delta_resume_rechecks_delivery_and_hidden_rows(api):
+    _, at = account("resumealice")
+    _, bt = account("resumebob")
+    a,b = auth(at),auth(bt)
+    sender,key = device(api,at)
+    receiver,_ = device(api,bt)
+    chat = api.post("/chats",headers=a,json={"username":"resumebob"}).json()["id"]
+    path = f"/chats/{chat}/messages"
+    def send():
+        logical = str(uuid4())
+        box = main.canonical({"v":1,"n":b64(os.urandom(12)),"t":b64(os.urandom(16)),"c":b64(os.urandom(8))})
+        payload = main.canonical({"id":logical,"sender":sender["id"],"boxes":{d["id"]:box for d in (sender,receiver)}})
+        result = api.post(path,headers=a,json={"body":main.canonical({"v":2,"payload":payload,"sig":signature(key,["NEXCHAT/message/v2",chat,payload])}),"retry_id":logical})
+        assert result.status_code == 201, result.text
+        return result.json()["id"]
+    first,second = send(),send()
+    def subscribe(sock, hint=None):
+        sock.send_json({"token":bt,"sync":3})
+        assert sock.receive_json() == {"type":"ready"}
+        command = {"op":"subscribe","id":1,"chat":chat}
+        if hint is not None:
+            command["resume"] = hint
+        sock.send_json(command)
+        return sock.receive_json()
+    with api.websocket_connect("/ws/account") as sock:
+        snapshot = subscribe(sock)
+        assert set(snapshot["ids"]) == {first,second}
+        assert len(snapshot["upserts"]) == 2
+        hint = {"keys":snapshot["keys"],"versions":snapshot["versions"]}
+    with api.websocket_connect("/ws/account") as sock:
+        same = subscribe(sock,hint)
+        assert same["ids"] == snapshot["ids"]
+        assert same["upserts"] == [] and same["versions"] == {}
+    assert api.post(f"/chats/{chat}/delivered",headers=b,json={"ids":[first]}).is_success
+    assert api.put(f"{path}/{second}",headers=b,json={"action":"hide"}).is_success
+    third = send()
+    with api.websocket_connect("/ws/account") as sock:
+        changed = subscribe(sock,hint)
+        assert set(changed["ids"]) == {first,third}
+        assert {row["id"] for row in changed["upserts"]} == {first,third}
+        assert next(row for row in changed["upserts"] if row["id"] == first)["delivered"]
+        assert changed["versions"][first] != hint["versions"][first]
+    with api.websocket_connect("/ws/account") as sock:
+        reset = subscribe(sock,{**hint,"keys":"0"*64})
+        assert len(reset["upserts"]) == 2
+    # A resume hint never bypasses membership or device authorization.
+    with main.db() as conn:
+        conn.execute("UPDATE sessions SET expires_at=now()-interval '1 second' WHERE token_hash=%s",
+                     (main.digest(bt),))
+    with api.websocket_connect("/ws/account") as sock:
+        sock.send_json({"token":bt,"sync":3})
+        assert sock.receive()["type"] == "websocket.close"

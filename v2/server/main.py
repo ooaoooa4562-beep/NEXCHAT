@@ -560,8 +560,9 @@ async def account_realtime(ws: WebSocket):
         async with write_lock:
             await asyncio.wait_for(ws.send_json(frame), timeout=15)
 
-    async def watch_chat(token, chat, sid):
+    async def watch_chat(token, chat, sid, resume_keys, known):
         previous = {}
+        previous_versions = {}
         previous_order = previous_keys = None
         try:
             with chat_events.watch(chat) as wake:
@@ -571,10 +572,24 @@ async def account_realtime(ws: WebSocket):
                     current = {row["id"]: row for row in rows}
                     order = list(current)
                     if current != previous or order != previous_order or keys != previous_keys:
+                        # Versions describe the full authorized row, including delivery,
+                        # saved/pinned state, expiry and encrypted body. Never trust
+                        # a client version for authorization or for a changed roster.
+                        versions = {
+                            key: previous_versions[key]
+                            if key in previous_versions and previous.get(key) == row
+                            else digest(json.dumps(row, sort_keys=True, separators=(",", ":")))
+                            for key, row in current.items()
+                        }
+                        baseline = (known if resume_keys == keys else {}) if previous_order is None else (
+                            previous_versions if previous_keys == keys else {})
+                        changed = [key for key in order if baseline.get(key) != versions[key]]
                         await emit({"type": "window", "subscription": sid, "chat": str(chat),
                                     "keys": keys, "ids": order,
-                                    "upserts": [row for key, row in current.items() if previous.get(key) != row]})
-                        previous, previous_order, previous_keys = current, order, keys
+                                    "upserts": [current[key] for key in changed],
+                                    "versions": {key: versions[key] for key in changed}})
+                        previous, previous_versions = current, versions
+                        previous_order, previous_keys = order, keys
                     try:
                         await asyncio.wait_for(wake.wait(), timeout=6)
                     except asyncio.TimeoutError:
@@ -609,7 +624,7 @@ async def account_realtime(ws: WebSocket):
             if now >= deadline:
                 deadline, count = now + 60, 0
             count += 1
-            if len(raw) > 1024 or count > 120:
+            if len(raw) > 8192 or count > 120:
                 raise ValueError("Command limit")
             command = json.loads(raw)
             if not isinstance(command, dict):
@@ -628,7 +643,20 @@ async def account_realtime(ws: WebSocket):
                 await emit({"type": "error", "subscription": sid, "status": 429})
                 continue
             chat = UUID(command.get("chat", ""))
-            tasks[sid] = asyncio.create_task(watch_chat(token, chat, sid))
+            known, resume_keys = {}, None
+            resume = command.get("resume")
+            if resume is not None:
+                if not isinstance(resume, dict):
+                    raise ValueError("Invalid resume")
+                resume_keys = resume.get("keys")
+                known = resume.get("versions")
+                if (not isinstance(resume_keys, str) or not re.fullmatch(r"[0-9a-f]{64}", resume_keys)
+                        or not isinstance(known, dict) or len(known) > 40):
+                    raise ValueError("Invalid resume")
+                for mid, version in known.items():
+                    if str(UUID(mid)) != mid or not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version):
+                        raise ValueError("Invalid row version")
+            tasks[sid] = asyncio.create_task(watch_chat(token, chat, sid, resume_keys, known))
     except (psycopg.Error, PoolTimeout, TooManyRequests):
         with suppress(RuntimeError, WebSocketDisconnect):
             await ws.close(code=1013)

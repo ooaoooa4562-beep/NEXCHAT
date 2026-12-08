@@ -118,6 +118,8 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  final accepted=<String,ChatRow>{};
  final wire=<String,ChatRow>{};
  final decoded=<String,ChatRow>{};
+ final rowVersions=<String,String>{};
+ String? resumeKeys;
  final older=<ChatRow>[];
  final scroll=ScrollController();
  List<String> window=[];
@@ -287,13 +289,13 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   if(!mounted||disposed)return;
   accessDenied=false;
   final stalePin=localPin!=null&&localPin!=fingerprint;
-  setState((){if(stalePin){messages=[];older.clear();decoded.clear();wire.clear();window=[];hasSnapshot=false;}candidateRoster=roster;safetyCode=fingerprint;verifiedRoster=trusted?roster:null;localPin=trusted?fingerprint:null;
-    if(!trusted){messages=[];older.clear();decoded.clear();wire.clear();window=[];keyError=previous==null?'Сверьте код секретного чата с собеседником.':'Состав устройств изменился. Перед отправкой сверьте новый код с собеседником.';}});
+  setState((){if(stalePin){messages=[];older.clear();decoded.clear();wire.clear();rowVersions.clear();resumeKeys=null;window=[];hasSnapshot=false;}candidateRoster=roster;safetyCode=fingerprint;verifiedRoster=trusted?roster:null;localPin=trusted?fingerprint:null;
+    if(!trusted){messages=[];older.clear();decoded.clear();wire.clear();rowVersions.clear();resumeKeys=null;window=[];keyError=previous==null?'Сверьте код секретного чата с собеседником.':'Состав устройств изменился. Перед отправкой сверьте новый код с собеседником.';}});
   if(!trusted && !secret){await cache.save(fingerprint,[]);}
   if(trusted && !disposed){widget.outbox.rememberRoster(chatId,roster);widget.outbox.wake();unawaited(connect());}
  }catch(e){if(mounted&&!disposed){
     accessDenied=e is DeviceAccessException && [401,403,404].contains(e.status);
-    setState((){keyError=e.toString();if(accessDenied){localPin=null;messages=[];older.clear();decoded.clear();wire.clear();}});
+    setState((){keyError=e.toString();if(accessDenied){localPin=null;messages=[];older.clear();decoded.clear();wire.clear();rowVersions.clear();resumeKeys=null;}});
     if(accessDenied){unawaited(cache.save('',[]).catchError((Object _){}));}
     if(!accessDenied && !secret && widget.chat['peer_id']!=null && verifiedRoster==null && messages.isEmpty){
       unawaited(restoreLegacy(generation));
@@ -343,7 +345,8 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  try{
   subscription=widget.outbox.connections.subscribe(chatId,
     (event){_frames=_frames.then((_)=>receive(event,attempt)).catchError((Object _){});},
-    ()=>reconnect(attempt));
+    ()=>reconnect(attempt), resumeKeys:resumeKeys==safetyCode?resumeKeys:null,
+    versions:resumeKeys==safetyCode?rowVersions:const <String,String>{});
  }catch(_){reconnect(attempt);}
  }
  Future<void> receive(dynamic event,int attempt) async{
@@ -356,25 +359,398 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   if(frame is Map && frame['type']=='window'){
     if(frame['keys']!=safetyCode){
       setState((){verifiedRoster=null;localPin=null;connected=false;keyError='Изменились ключи. Проверяем устройства…';});
+      rowVersions.clear();resumeKeys=null;wire.clear();decoded.clear();older.clear();window=[];
       generation++;subscription?.close();subscription=null;scheduleReconnect(prepare);return;
     }
     rows=frame['upserts'] as List;ids=(frame['ids'] as List).cast<String>();
   }else{
     rows=frame as List;ids=rows.map((r)=>r['id'] as String).toList();
   }
+  // Stage updates so a disconnected or superseded frame cannot leave the
+  // ciphertext map ahead of its verified plaintext and resume versions.
+  final nextWire=Map<String,ChatRow>.of(wire);
+  final nextDecoded=Map<String,ChatRow>.of(decoded);
+  final nextVersions=Map<String,String>.of(rowVersions);
   final changed=<dynamic>[];
   for(final raw in rows){
     final row=Map<String,dynamic>.from(raw as Map),id=row['id'] as String;
     final old=wire[id];
-    if(old!=null && decoded[id]!=null && old['body']==row['body'] && old['sender_id']==row['sender_id'] && old['has_attachment']==row['has_attachment']){
-      decoded[id]={...decoded[id]!,...row,'body':decoded[id]!['body']};
+    if(old!=null && decoded[id]!=null && old['body']==row['body'] && old['sender_id']==row['sender_id'] && old['has_attachment']==row['has_attachment'] && old['encryption_version']==row['encryption_version']){
+      nextDecoded[id]={...decoded[id]!,...row,'body':decoded[id]!['body']};
     }else{changed.add(row);}
-    wire[id]=row;
+    nextWire[id]=row;
   }
   final clear=await decodePage(changed,roster);
   if(disposed||attempt!=generation)return;
-  for(final row in clear){decoded[row['id']]=row;}
+  for(final row in clear){nextDecoded[row['id']]=row;}
   final live=ids.toSet();
+  if(live.length!=ids.length || ids.any((id)=>!nextWire.containsKey(id)||!nextDecoded.containsKey(id))){
+    throw const FormatException('Incomplete history window');
+  }
+  if(frame is Map && frame['versions'] is Map){
+    final versions=Map<String,String>.from(frame['versions'] as Map);
+    for(final raw in rows){
+      final id=raw['id'] as String;
+      final version=versions[id];
+      if(version==null || !RegExp(r'^[0-9a-f]{64}
+  if(older.isNotEmpty && window.isNotEmpty && ids.isNotEmpty){
+    // A shifted full window evicts its oldest row. Retain it only when
+    // paginating, after checking visibility again on the next older-page load.
+    if(window.first!=ids.first){older.clear();}
+  }
+  window=ids;reconnects=0;
+  final seen=<String>{};
+  final page=ids.map((id)=>decoded[id]).whereType<ChatRow>().map((row){
+    final id=row['client_id'] as String?;
+    if(id!=null && !seen.add(id))return <String,dynamic>{...row,'client_id':null,'file':null,'verified':false,'body':'Повтор зашифрованного сообщения'};
+    return row;
+  }).toList();
+  final sent=page.map((m)=>m['client_id']).toSet();
+  final pendingBefore=widget.outbox.items.where((m)=>m['chat']==chatId && sent.contains(m['id'])).toList();
+  for(final item in pendingBefore){if(item['error']!=null){unawaited(widget.outbox.change((list)=>list.removeWhere((r)=>r['id']==item['id'])));}}
+  setState((){hasOlder=older.isEmpty?ids.length>=(frame is Map?40:100):hasOlder;hasSnapshot=true;messages=[...older,...page];connected=true;accepted.removeWhere((id,_)=>sent.contains(id));});
+  if(!secret && localPin!=null)unawaited(cache.save(localPin!,page).catchError((Object _){}));
+  if(frame is Map){
+    final incoming=page.where((m)=>m['sender_id']!=widget.uid && m['verified']==true && m['delivered']==false).map((m)=>m['id']).toList();
+    if(incoming.isNotEmpty)unawaited(deliver(incoming));
+  }
+  scheduleExpiry();unawaited(maybeReply(page));widget.outbox.wake();
+ }catch(_){if(!disposed&&attempt==generation){
+   // A full snapshot repairs any lost/incomplete resume state.
+   rowVersions.clear();resumeKeys=null;wire.clear();decoded.clear();window=[];
+   subscription?.close();subscription=null;reconnect(attempt);
+ }} 
+ }
+ Future<void> deliver(List<dynamic> ids)async{
+   try{await client.post(Uri.parse('$base$path/delivered'),headers:headers,body:jsonEncode({'ids':ids})).timeout(const Duration(seconds:15));}catch(_){}
+ }
+ Future<List<Map<String,dynamic>>> decodePage(List rows,List<Map<String,dynamic>> roster) async {
+ final clear=<Map<String,dynamic>>[];
+ Future<Future<String> Function(String,String)>? opener;
+ final peer=widget.chat['peer_id']?.toString()??roster.where((d)=>d['user_id']!=widget.uid).firstOrNull?['user_id']?.toString();
+ final nonces=<String>{};
+ for(final item in rows){
+  final m=Map<String,dynamic>.from(item as Map);
+  final sender=m['sender_id'].toString();
+  bool verified=false;String? clientId;
+  PrivateAttachment? file;
+  String label='Сообщение не прошло проверку шифрования';
+  try{
+    if(m['body']==null){label='Старое сообщение без подтверждённого E2EE';}
+    else {
+      final envelope=m['body'] as String;
+      final outer=jsonDecode(envelope) as Map;
+      if(outer['v']==1 && m['encryption_version']!=2 && !secret && peer!=null){
+        label='Сообщение E2EE v1 · нужен ранее сверенный ключ';
+        final nonce='v1:${outer['n']}';
+        if(nonces.add(nonce)){
+          label=await widget.multi.core.openLegacy(envelope,chatId,peer,sender);
+          m['legacy']=true;
+        }
+      }else if(outer['v']!=2){label='Сообщение предыдущей версии E2EE';}
+      else{
+        final id=(jsonDecode(outer['payload'] as String) as Map)['id'] as String;
+        if(!nonces.contains(id)){
+          opener??=widget.multi.pageDecryptor(chatId,roster);
+          final clear=await (await opener)(envelope,sender);
+          if(m['has_attachment']==true){
+            file=PrivateAttachment.parse(clear);
+            label=file.name;
+          }else{
+            label=clear;
+          }
+          clientId=id;nonces.add(id);
+          verified=true;
+        }
+      }
+    }
+  }catch(_){}
+  clear.add({...m,'client_id':clientId,'body':label,'verified':verified,'file':file});
+ }
+ return clear;
+ }
+ Future<void> openContact() async {
+   await Navigator.push(context,MaterialPageRoute(builder:(_)=>ContactProfile(
+     api:ProfileApi(base,widget.token),chat:chatId,download:download,
+     verify:safetyCode==null?null:verify,
+     page:(before)async{
+       final roster=verifiedRoster;
+       if(roster==null||disposed)throw StateError('Подтвердите ключи переписки');
+       final uri=Uri.parse('$base$path/messages').replace(queryParameters:{if(before!=null)'before':before});
+       final r=await http.get(uri,headers:headers).timeout(const Duration(seconds:30));
+       if(r.statusCode!=200||disposed||verifiedRoster!=roster)throw StateError('История недоступна');
+       return decodePage(jsonDecode(r.body) as List,roster);
+     }
+   )));
+ }
+ Future<void> openHistory(HistoryView view) async {
+   final roster=verifiedRoster;
+   if(roster==null)return;
+   await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationHistory(
+     view:view,
+     page:(before) async {
+       final uri=Uri.parse('$base$path/messages').replace(queryParameters:{
+         if(before!=null)'before':before,
+         if(view==HistoryView.saved)'saved':'true',
+         if(view==HistoryView.pinned)'pinned':'true',
+       });
+       final r=await http.get(uri,headers:headers).timeout(const Duration(seconds:30));
+       if(r.statusCode!=200 || disposed || verifiedRoster!=roster)throw StateError('История недоступна');
+       return decodePage(jsonDecode(r.body) as List,roster);
+     },
+   )));
+ }
+ Future<void> attach(bool photo,{bool camera=false,String? capture}) async {
+   if(sending || verifiedRoster==null)return;
+   setState(()=>sending=true);
+   final client=HttpClient()..connectionTimeout=const Duration(seconds:20);
+   transfer=client;
+   try {
+     CapturedMessage? recorded;
+     XFile? chosen;
+     if(capture!=null){
+       recorded=await Navigator.push<CapturedMessage>(context,MaterialPageRoute(builder:(_)=>MessageCapture(prefs:widget.prefs,video:capture=='video')));
+       if(recorded==null||!mounted)return;
+     }else if(photo){
+       chosen=await ImagePicker().pickImage(source:camera?ImageSource.camera:ImageSource.gallery,maxWidth:1920,maxHeight:1920,imageQuality:80);
+     }else{
+       final pick=await FilePicker.platform.pickFiles(withData:false);
+       if(pick!=null)chosen=pick.xFiles.single;
+     }
+     if(camera)widget.prefs.recordDiagnostic('camera.test');
+     if(!mounted||(chosen==null&&recorded==null))return;
+     if(chosen!=null&&await chosen.length()>maxAttachmentBytes)throw const FormatException('Лимит файла — 8 МиБ');
+     final bytes=recorded?.bytes??await boundedRead(chosen!.openRead(),maxAttachmentBytes);
+     final sealed=await PrivateAttachment.seal(recorded?.name??chosen!.name,bytes,chatId);
+     final fresh=await widget.multi.roster(chatId);
+     if(!await widget.multi.trusted(chatId,fresh)){await prepare();return;}
+     final envelope=await widget.multi.encrypt(await sealed.file.descriptor(),chatId,fresh);
+     if(!mounted||disposed)return;
+     setState(()=>progress=0);
+     await uploadEncryptedFile(client,Uri.parse('$base$path/attachments'),widget.token,envelope,sealed.ciphertext,
+       (value){if(mounted)setState(()=>progress=value);}).timeout(const Duration(seconds:90));
+   }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Вложение не отправлено. $e')));}
+   finally{client.close(force:true);transfer=null;if(mounted)setState((){sending=false;progress=null;});}
+ }
+ Future<void> download(Map<String,dynamic> message) async {
+   final file=message['file'] as PrivateAttachment?;
+   if(file==null || sending)return;
+   setState(()=>sending=true);
+   final client=HttpClient()..connectionTimeout=const Duration(seconds:20);
+   transfer=client;
+   try{
+     final uri=Uri.parse('$base$path/messages/${message['id']}/attachment');
+     if(uri.scheme!='https')throw StateError('Требуется HTTPS');
+     final request=await client.getUrl(uri);
+     request.followRedirects=false;
+     request.headers.set(HttpHeaders.authorizationHeader,'Bearer ${widget.token}');
+     final response=await request.close().timeout(const Duration(seconds:30));
+     if(response.statusCode!=200)throw StateError('Файл недоступен');
+     final bytes=await boundedRead(response,file.size+28).timeout(const Duration(seconds:90));
+     final clear=await file.open(bytes,chatId);
+     if(!mounted)return;
+     if(widget.prefs.premium&&Platform.isAndroid&&RegExp(r'\.mp4$',caseSensitive:false).hasMatch(file.name)){
+       final dir=await Directory.systemTemp.createTemp('nexchat-quality-');
+       try{
+         final temp=File('${dir.path}/video.mp4');await temp.writeAsBytes(clear,flush:true);
+         Map<String,dynamic>? info;
+         try{info=await const MethodChannel('nexchat/capture').invokeMapMethod<String,dynamic>('metadata',{'path':temp.path});}catch(_){}
+         if(!mounted)return;
+         final details=info==null?'Характеристики неизвестны':'${info['width']}×${info['height']} · ${(info['fps'] as num).toStringAsFixed(1)} FPS';
+         final export=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(title:const Text('NEXUS Premium · оригинал видео'),content:Text('$details\nСохранение без перекодирования. 2K и 120 FPS доступны, если присутствуют в исходном файле.'),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Открыть / обычное действие')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Скачать оригинал'))]));
+         if(export==true&&mounted){await FilePicker.platform.saveFile(dialogTitle:'Сохранить оригинал видео',fileName:file.name,bytes:clear);return;}
+       }finally{try{await dir.delete(recursive:true);}catch(_){}}
+     }
+     if(!mounted)return;
+     if(isRecordedVoice(file.name)||(isRecordedVideo(file.name)&&Platform.isAndroid)){
+       await showModalBottomSheet<void>(context:context,isScrollControlled:true,builder:(_)=>RecordedPlayback(bytes:clear,video:isRecordedVideo(file.name)));
+     }else{
+       await FilePicker.platform.saveFile(dialogTitle:'Сохранить расшифрованный файл',fileName:file.name,bytes:clear);
+     }
+   }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось проверить или сохранить файл')));}
+   finally{client.close(force:true);transfer=null;if(mounted)setState(()=>sending=false);}
+ }
+ Future<void> messageMenu(Map<String,dynamic> message) async {
+   final own=message['sender_id']==widget.uid;
+   final saved=message['saved']==true,pinned=message['pinned']==true;
+   final action=await showModalBottomSheet<String>(context:context,builder:(c)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
+     if(message['verified']==true&&message['file']==null)ListTile(leading:const Icon(Icons.translate),title:const Text('Перевести с NEX AI'),onTap:()=>Navigator.pop(c,'translate')),
+     ListTile(leading:const Icon(Icons.bookmark_outline),title:Text(saved?'Убрать из избранного':'Добавить в избранное'),onTap:()=>Navigator.pop(c,saved?'unsave':'save')),
+     ListTile(leading:const Icon(Icons.push_pin_outlined),title:Text(pinned?'Открепить':'Закрепить в чате'),onTap:()=>Navigator.pop(c,pinned?'unpin':'pin')),
+     ListTile(leading:const Icon(Icons.visibility_off_outlined),title:const Text('Удалить у себя'),onTap:()=>Navigator.pop(c,'hide')),
+     if(own)ListTile(leading:const Icon(Icons.delete_outline),title:const Text('Удалить у всех'),onTap:()=>Navigator.pop(c,'remove')),
+   ])));
+   if(action==null||!mounted)return;
+   if(action=='translate'){await openNexAi(context,ProfileApi(base,widget.token),message['body'].toString(),translationOnly:true);return;}
+   if(action=='hide'||action=='remove'){
+     final confirmed=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
+       title:Text(action=='hide'?'Удалить у себя?':'Удалить у всех?'),
+       content:Text(action=='hide'?'Сообщение исчезнет на ваших устройствах.':'Сообщение будет удалено из истории участников.'),
+       actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Удалить'))],
+     ));
+     if(confirmed!=true||!mounted)return;
+   }
+   try{
+     final uri=Uri.parse('$base$path/messages/${message['id']}');
+     final r=await http.put(uri,headers:headers,body:jsonEncode({'action':action})).timeout(const Duration(seconds:30));
+     if(r.statusCode!=200)throw StateError('Действие недоступно');
+     if(mounted && (action=='hide'||action=='remove')){
+       setState((){messages.removeWhere((m)=>m['id']==message['id']);older.removeWhere((m)=>m['id']==message['id']);});
+       if(!secret&&localPin!=null)await cache.save(localPin!,messages);
+     }
+   }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось изменить сообщение')));}
+ }
+ void reconnect(int attempt){
+ if(!mounted||disposed||!foreground||attempt!=generation||verifiedRoster==null)return;
+ setState(()=>connected=false);scheduleReconnect(connect);
+ }
+ void scheduleReconnect(Future<void> Function() action){
+   retry?.cancel();
+   if(disposed||!foreground)return;
+   final delay=500*(1<<reconnects.clamp(0,6));
+   reconnects=(reconnects+1).clamp(0,6);
+   retry=Timer(Duration(milliseconds:delay+jitter.nextInt(delay~/2+1)),action);
+ }
+ Future<void> send() async{
+ final original=input.text,body=original.trim(),pin=localPin;
+ if(body.isEmpty||persisting||pin==null||disposed)return;
+ if(utf8.encode(body).length>widget.prefs.textLimit){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Сообщение слишком длинное')));return;}
+ final timer=ChatTiming.start();persisting=true;
+ try{
+   await widget.outbox.enqueue(chatId,body,widget.multi.newId(),pin);
+   if(!disposed){ChatTiming.painted('queued_frame',timer);if(input.text==original){input.clear();persistDraft();}}
+ }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось сохранить сообщение в очереди')));}
+ finally{persisting=false;}
+ }
+ void scheduleExpiry(){
+   expiry?.cancel();
+   final now=DateTime.now().toUtc();
+   final times=messages.map((r)=>DateTime.tryParse(r['expires_at']?.toString()??'')).whereType<DateTime>();
+   if(times.isEmpty)return;
+   final first=times.reduce((a,b)=>a.isBefore(b)?a:b);
+   expiry=Timer(first.isBefore(now)?Duration.zero:first.difference(now),(){
+     if(disposed)return;
+     final instant=DateTime.now().toUtc();
+     bool expired(ChatRow row){final t=DateTime.tryParse(row['expires_at']?.toString()??'');return t!=null&&!t.isAfter(instant);}
+     setState((){messages.removeWhere(expired);older.removeWhere(expired);decoded.removeWhere((_,r)=>expired(r));});
+     scheduleExpiry();
+   });
+ }
+ @override void didChangeAppLifecycleState(AppLifecycleState state){
+   if(state==AppLifecycleState.inactive || disposed)return;
+   final active=state==AppLifecycleState.resumed;
+   if(foreground==active)return;
+   foreground=active;
+   if(active){scheduleExpiry();unawaited(prepare());}
+   else{generation++;retry?.cancel();subscription?.close();subscription=null;connected=false;persistDraft();}
+ }
+ @override void dispose(){disposed=true;WidgetsBinding.instance.removeObserver(this);expiry?.cancel();client.close();receipts?.cancel();widget.outbox.removeListener(observeQueue);scroll.dispose();widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();subscription?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ Widget messageBubble(Map<String,dynamic> m,ChatLook look){
+  final own=m['sender_id']==widget.uid,prefs=widget.prefs;
+  final textColor=look.textColor(own,prefs.accent,prefs.bubbleGradient);
+  final time=DateTime.tryParse(m['created_at']?.toString()??'')?.toLocal();
+  final label=m['file']==null?m['body'].toString():isRecordedVoice((m['file'] as PrivateAttachment).name)?'🎙 Голосовое сообщение · Воспроизвести':isRecordedVideo((m['file'] as PrivateAttachment).name)?'🎥 Видеосообщение · Открыть':'📎 ${m["body"]} · Скачать';
+  return GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:m['local']==true?null:()=>messageMenu(m),onSecondaryTap:m['local']==true?null:()=>messageMenu(m),child:Align(alignment:own?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:EdgeInsets.all(look.spacing),padding:EdgeInsets.all(prefs.compact?8:12),decoration:BoxDecoration(color:look.bubble(own,prefs.accent),gradient:own?look.gradient(prefs.accent,prefs.bubbleGradient):null,borderRadius:BorderRadius.circular(look.radius??prefs.radius)),child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.end,children:[
+    NexLinkText(label,account:widget.uid,style:TextStyle(color:textColor,fontSize:look.fontSize??prefs.size,fontFamily:look.family,fontWeight:prefs.bold?FontWeight.bold:FontWeight.normal)),
+    if(m['legacy']==true)Text('Архив E2EE v1',style:TextStyle(color:textColor,fontSize:11)),
+    if(own && m['status']!=null)Text(m['status'] as String,style:TextStyle(color:textColor,fontSize:11)),
+    if(m['error']!=null)TextButton(onPressed:verifiedRoster==null?null:()=>widget.outbox.retryItem(m['id'],localPin!),child:const Text('Повторить')),
+    if(look.timestamps&&time!=null)Padding(padding:const EdgeInsets.only(top:3),child:Text(MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time)),style:TextStyle(color:textColor,fontSize:11))),
+  ]))));
+ }
+ @override Widget build(BuildContext context){
+ final look=widget.prefs.lookFor(chatId);
+ final composerColor=look.composer==null?Theme.of(context).colorScheme.surfaceContainerHighest:Color(look.composer!);
+ final composerText=ThemeData.estimateBrightnessForColor(composerColor)==Brightness.dark?Colors.white:Colors.black;
+ final compactHeader=MediaQuery.sizeOf(context).width<(widget.embedded?1000:480);
+ final bar=AppBar(
+   automaticallyImplyLeading:!widget.embedded,
+   title:InkWell(onTap:openContact,child:Row(children:[
+     if(!compactHeader)...[
+       CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),
+       const SizedBox(width:10),
+     ],
+     Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[
+       Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),
+       Text(verifiedRoster==null?'Подключение E2EE…':connected?(secret?'Секретный чат · ключи сверены':'E2EE'):'E2EE · подключение…',maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12)),
+     ])),
+   ])),
+   actions:[
+     if(safetyCode!=null)IconButton(onPressed:verify,tooltip:'Код безопасности',icon:Icon(verifiedRoster==null?Icons.lock_open:Icons.lock)),
+     if(compactHeader)
+       PopupMenuButton<String>(
+         tooltip:'Действия чата',
+         onSelected:(value){
+           switch(value){
+             case 'appearance': widget.prefs.openAppearance(context,chatId); break;
+             case 'games': Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())); break;
+             case 'search': openHistory(HistoryView.search); break;
+             case 'saved': openHistory(HistoryView.saved); break;
+             case 'pinned': openHistory(HistoryView.pinned); break;
+           }
+         },
+         itemBuilder:(_)=>[
+           const PopupMenuItem(value:'appearance',child:Text('Оформление этого чата')),
+           const PopupMenuItem(value:'games',child:Text('NEX Games · локальная игра')),
+           if(verifiedRoster!=null)...const [
+             PopupMenuItem(value:'search',child:Text('Поиск в переписке')),
+             PopupMenuItem(value:'saved',child:Text('Избранные сообщения')),
+             PopupMenuItem(value:'pinned',child:Text('Закреплённые сообщения')),
+           ],
+         ],
+       )
+     else ...[
+       IconButton(tooltip:'Оформление этого чата',onPressed:()=>widget.prefs.openAppearance(context,chatId),icon:const Icon(Icons.palette_outlined)),
+       IconButton(tooltip:'NEX Games · локальная игра',onPressed:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())),icon:const Icon(Icons.sports_esports)),
+       if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
+         PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
+         PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
+         PopupMenuItem(value:HistoryView.pinned,child:Text('Закреплённые сообщения')),
+       ]),
+     ],
+   ],
+ );
+ final Widget body;
+ final blocked=accessDenied || verifiedRoster==null && (secret || candidateRoster!=null);
+ final pending=<String,ChatRow>{for(final r in widget.outbox.items.where((i)=>i['chat']==chatId))r['id']:r,...accepted}.values;
+ final received=messages.map((r)=>r['client_id']).toSet();
+ final local=pending.where((r)=>!received.contains(r['id'])).map((r)=><String,dynamic>{...r,'local':true,'sender_id':widget.uid,
+   'status':r['error']??(r['server_id']==null?'В очереди':'Отправлено')}).toList();
+ final count=messages.length+local.length;
+ body=Container(decoration:widget.prefs.background(chatId),child:Column(children:[
+ if(verifiedRoster==null && (keyError!=null || blocked))Padding(padding:const EdgeInsets.all(8),child:Column(children:[
+ Text(keyError??'Подключение защищённого чата…',textAlign:TextAlign.center),
+ if(safetyCode!=null)FilledButton(onPressed:preparing?null:verify,child:const Text('Сравнить код безопасности')),
+ if(!preparing)TextButton(onPressed:prepare,child:const Text('Обновить ключи'))])),
+ Expanded(child:ListView.builder(controller:scroll,reverse:true,padding:const EdgeInsets.all(16),itemCount:blocked?0:count,itemBuilder:(context,index){
+   final i=count-index-1;
+   final m=i>=messages.length?local[i-messages.length]:messages[i];
+   return KeyedSubtree(key:ValueKey(m['client_id']??m['id']),child:messageBubble({ ...m,
+     if(m['sender_id']==widget.uid && m['local']!=true && m['delivered'] is bool)'status':m['delivered']==true?'Доставлено':'Отправлено'},look));
+ })),
+ if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
+ SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending&&verifiedRoster!=null,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send())),if(Platform.isAndroid)NexDictationButton(onPressed:draftReady&&!sending?dictate:null,color:composerText)]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:localPin==null||!draftReady?null:send,icon:const Icon(Icons.send)))])))
+ ]));
+ final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
+ return widget.embedded?Column(children:[bar,Expanded(child:content)]):Scaffold(appBar:bar,body:content);
+ }
+}
+).hasMatch(version)){
+        throw const FormatException('Invalid history version');
+      }
+      nextVersions[id]=version;
+    }
+  }else{
+    nextVersions.clear(); // Old servers still work, without resume hints.
+  }
+  nextVersions.removeWhere((id,_)=>!live.contains(id));
+  nextWire.removeWhere((id,_)=>!live.contains(id));
+  nextDecoded.removeWhere((id,_)=>!live.contains(id));
+  wire..clear()..addAll(nextWire);
+  decoded..clear()..addAll(nextDecoded);
+  rowVersions..clear()..addAll(nextVersions);
+  resumeKeys=frame is Map && frame['versions'] is Map?safetyCode:null;
   if(older.isNotEmpty && window.isNotEmpty && ids.isNotEmpty){
     // A shifted full window evicts its oldest row. Retain it only when
     // paginating, after checking visibility again on the next older-page load.
