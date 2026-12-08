@@ -606,6 +606,15 @@ def authorize_account_socket(token):
         bound_device(conn, token, uid)
 
 
+def typing_access(token, chat):
+    with db() as conn:
+        uid = history_access(conn, token, chat)
+        peer = conn.execute("SELECT user_id FROM chat_members WHERE chat_id=%s AND user_id<>%s", (chat, uid)).fetchone()
+        if not peer or blocked(conn, uid, peer[0]):
+            raise HTTPException(403, "Typing unavailable")
+        return uid
+
+
 @app.websocket("/ws/account")
 async def account_realtime(ws: WebSocket):
     ip = ws.client.host if ws.client else "unknown"
@@ -614,6 +623,10 @@ async def account_realtime(ws: WebSocket):
         return
     await ws.accept()
     tasks = {}
+    typing_tasks = {}
+    subscribed = {}
+    typing_last = {}
+    typing_enabled = False
     write_lock = asyncio.Lock()
 
     async def emit(frame):
@@ -659,7 +672,35 @@ async def account_realtime(ws: WebSocket):
         except (psycopg.Error, PoolTimeout, TooManyRequests):
             await emit({"type": "error", "subscription": sid, "status": 503})
 
+    async def watch_typing(token, chat, sid, queue):
+        while True:
+            sender, active = await queue.get()
+            try:
+                receiver = await asyncio.to_thread(typing_access, token, chat)
+                if sender != receiver:
+                    await emit({"type":"typing","subscription":sid,"chat":str(chat),"active":active})
+            except HTTPException:
+                return
+            except (psycopg.Error, PoolTimeout, TooManyRequests):
+                continue
+
+    async def run_subscription(token, chat, sid, resume_keys, known):
+        if not typing_enabled:
+            await watch_chat(token, chat, sid, resume_keys, known)
+            return
+        with chat_events.watch_typing(chat) as queue:
+            typing_tasks[sid] = asyncio.create_task(watch_typing(token, chat, sid, queue))
+            try:
+                await watch_chat(token, chat, sid, resume_keys, known)
+            finally:
+                task = typing_tasks.pop(sid, None)
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def stop(sid):
+        subscribed.pop(sid, None)
+        typing_last.pop(sid, None)
         task = tasks.pop(sid, None)
         if task is not None:
             task.cancel()
@@ -676,7 +717,8 @@ async def account_realtime(ws: WebSocket):
         if not isinstance(token, str) or not 0 < len(token) <= 128:
             raise ValueError("Invalid token")
         await asyncio.to_thread(authorize_account_socket, token)
-        await emit({"type": "ready", "probe": True})
+        typing_enabled = auth.get("typing") is True
+        await emit({"type": "ready", "probe": True, **({"typing":True} if typing_enabled else {})})
         deadline, count = monotonic() + 60, 0
         while True:
             raw = await ws.receive_text()
@@ -697,6 +739,20 @@ async def account_realtime(ws: WebSocket):
                 raise ValueError("Invalid subscription")
             if command.get("op") == "unsubscribe":
                 await stop(sid)
+                continue
+            if command.get("op") == "typing":
+                active = command.get("active")
+                if not typing_enabled or type(active) is not bool or sid not in subscribed:
+                    continue
+                previous = typing_last.get(sid)
+                if previous is not None and previous[0] == active and now-previous[1] < 3:
+                    continue
+                try:
+                    uid = await asyncio.to_thread(typing_access, token, subscribed[sid])
+                except HTTPException:
+                    continue
+                typing_last[sid] = (active, now)
+                chat_events.typing(subscribed[sid], uid, active)
                 continue
             if command.get("op") != "subscribe" or sid in tasks:
                 raise ValueError("Invalid subscription operation")
@@ -719,7 +775,8 @@ async def account_realtime(ws: WebSocket):
                 for mid, version in known.items():
                     if str(UUID(mid)) != mid or not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version):
                         raise ValueError("Invalid row version")
-            tasks[sid] = asyncio.create_task(watch_chat(token, chat, sid, resume_keys, known))
+            subscribed[sid] = chat
+            tasks[sid] = asyncio.create_task(run_subscription(token, chat, sid, resume_keys, known))
     except (psycopg.Error, PoolTimeout, TooManyRequests):
         with suppress(RuntimeError, WebSocketDisconnect):
             await ws.close(code=1013)

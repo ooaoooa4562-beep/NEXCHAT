@@ -110,10 +110,10 @@ class ChatOutbox extends ChangeNotifier {
     notifyListeners();
     wake();
   }
-  Future<void> enqueue(String chat,String text,String id,String pin) async {
+  Future<void> enqueue(String chat,String text,String id,String pin,{DateTime? composedAt}) async {
     await change((rows){
       if(rows.length>=60)throw StateError('Очередь заполнена');
-      rows.add({'id':id,'chat':chat,'body':text,'pin':pin,'created_at':DateTime.now().toUtc().toIso8601String()});
+      rows.add({'id':id,'chat':chat,'body':text,'pin':pin,'created_at':(composedAt??DateTime.now()).toUtc().toIso8601String()});
     });
     wake();
   }

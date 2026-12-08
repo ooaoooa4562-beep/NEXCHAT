@@ -14,6 +14,7 @@ class ConnectionManager {
   bool _opening = false, _disposed = false, _suspended = false;
 
   final monitor = NetworkMonitor();
+  bool _typingSupported = false;
   bool offline = false;
   bool get saver => monitor.saver;
   void configure(
@@ -42,10 +43,10 @@ class ConnectionManager {
 
   ChatSubscription subscribe(
       String chat, void Function(String) onFrame, void Function() onLost,
-      {String? resumeKeys, Map<String, String> versions = const {}}) {
+      {String? resumeKeys, Map<String, String> versions = const {}, void Function(bool)? onTyping}) {
     if (_disposed) throw StateError('Connection manager closed');
     final sub = ChatSubscription._(this, ++_next, chat, onFrame, onLost,
-        resumeKeys, Map<String, String>.of(versions));
+        resumeKeys, Map<String, String>.of(versions), onTyping);
     _subscriptions[sub.id] = sub;
     if (_socket != null) {
       _sendSubscription(sub);
@@ -101,7 +102,7 @@ class ConnectionManager {
       }
       _socket = ws;
       ws.pingInterval = const Duration(seconds: 30);
-      _send({'token': token, 'sync': 3});
+      _send({'token': token, 'sync': 3, 'typing': true});
       final clock = Stopwatch();
       DateTime? lastProbe;
       ws.listen((event) {
@@ -111,6 +112,7 @@ class ConnectionManager {
           monitor.received += utf8.encode(event).length;
           if (frame['type'] == 'ready') {
             monitor.connected = true;
+            _typingSupported = frame['typing'] == true;
             if (frame['probe'] == true) {
               lastProbe = DateTime.now();
               clock.start();
@@ -134,6 +136,8 @@ class ConnectionManager {
           if (frame['type'] == 'error') {
             sub.close();
             sub.onLost();
+          } else if (frame['type'] == 'typing' && frame['chat'] == sub.chat) {
+            sub.onTyping?.call(frame['active'] == true);
           } else if (frame['type'] == 'window' && frame['chat'] == sub.chat) {
             if (lastProbe != null &&
                 !clock.isRunning &&
@@ -169,6 +173,12 @@ class ConnectionManager {
     }
   }
 
+  void _typing(ChatSubscription sub, bool active) {
+    if (_typingSupported && _socket != null && _subscriptions[sub.id] == sub) {
+      _send({'op':'typing','id':sub.id,'active':active});
+    }
+  }
+
   void _unsubscribe(ChatSubscription sub) {
     if (_subscriptions.remove(sub.id) == sub) {
       _send({'op': 'unsubscribe', 'id': sub.id});
@@ -180,6 +190,7 @@ class ConnectionManager {
     if (epoch != _epoch) return;
     _epoch++;
     _opening = false;
+    _typingSupported = false;
     monitor.connected = false;
     monitor.latencyMs = null;
     monitor.update();
@@ -214,7 +225,9 @@ class ConnectionManager {
 
 class ChatSubscription {
   ChatSubscription._(this._manager, this.id, this.chat, this.onFrame,
-      this.onLost, this.resumeKeys, this.versions);
+      this.onLost, this.resumeKeys, this.versions, this.onTyping);
+  final void Function(bool)? onTyping;
+  void typing(bool active) { if (!_closed) _manager._typing(this,active); }
   final String? resumeKeys;
   final Map<String, String> versions;
   final ConnectionManager _manager;

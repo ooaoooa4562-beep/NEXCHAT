@@ -268,6 +268,32 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  late final ChatCache cache;
  StreamSubscription<ChatRow>? receipts;
  final accepted=<String,ChatRow>{};
+ final optimistic=<String,ChatRow>{};
+ Timer? typingIdle,peerTypingExpiry;
+ DateTime? lastTyping;
+ bool peerTyping=false;
+ void typingChanged(String text){
+   if(disposed||!foreground||verifiedRoster==null||!connected||secret)return;
+   if(text.trim().isEmpty){stopTyping();return;}
+   final now=DateTime.now();
+   if(lastTyping==null||now.difference(lastTyping!)>=const Duration(seconds:4)){
+     subscription?.typing(true);lastTyping=now;
+   }
+   typingIdle?.cancel();
+   typingIdle=Timer(const Duration(seconds:5),stopTyping);
+ }
+ void stopTyping(){
+   typingIdle?.cancel();typingIdle=null;
+   if(lastTyping!=null){subscription?.typing(false);lastTyping=null;}
+ }
+ void showPeerTyping(bool active){
+   if(!mounted||disposed||!foreground||verifiedRoster==null||secret)return;
+   peerTypingExpiry?.cancel();
+   if(peerTyping!=active)setState(()=>peerTyping=active);
+   if(active)peerTypingExpiry=Timer(const Duration(seconds:6),(){
+     if(mounted&&!disposed&&peerTyping)setState(()=>peerTyping=false);
+   });
+ }
  final wire=<String,ChatRow>{};
  final decoded=<String,ChatRow>{};
  final rowVersions=<String,String>{};
@@ -433,6 +459,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  Future<void> prepare() async {
  if(preparing||disposed||!foreground)return;
  setState((){preparing=true;keyError=null;verifiedRoster=null;localPin=null;candidateRoster=null;safetyCode=null;connected=false;});
+ stopTyping();showPeerTyping(false);peerTyping=false;peerTypingExpiry?.cancel();
  replyBaseline=false;generation++;retry?.cancel();subscription?.close();subscription=null;
  try{
   final device=widget.multi.device?['state']=='active'?widget.multi.device!:await widget.multi.register('NEXCHAT / ${Platform.operatingSystem}');
@@ -516,7 +543,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  try{
   subscription=widget.outbox.connections.subscribe(chatId,
     (event){_frames=_frames.then((_)=>receive(event,attempt)).catchError((Object _){});},
-    ()=>reconnect(attempt), resumeKeys:resumeKeys==safetyCode?resumeKeys:null,
+    ()=>reconnect(attempt), onTyping:(active){if(attempt==generation)showPeerTyping(active);}, resumeKeys:resumeKeys==safetyCode?resumeKeys:null,
     versions:resumeKeys==safetyCode?rowVersions:const <String,String>{});
  }catch(_){reconnect(attempt);}
  }
@@ -794,7 +821,8 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  }
  void reconnect(int attempt){
  if(!mounted||disposed||!foreground||attempt!=generation||verifiedRoster==null)return;
- setState(()=>connected=false);scheduleReconnect(connect);
+ stopTyping();peerTypingExpiry?.cancel();
+ setState((){connected=false;peerTyping=false;});scheduleReconnect(connect);
  }
  void scheduleReconnect(Future<void> Function() action){
    retry?.cancel();
@@ -807,12 +835,15 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  final original=input.text,body=original.trim(),pin=localPin;
  if(body.isEmpty||persisting||pin==null||verifiedRoster==null||disposed)return;
  if(utf8.encode(body).length>widget.prefs.textLimit){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Сообщение слишком длинное')));return;}
- final timer=ChatTiming.start();persisting=true;
+ final timer=ChatTiming.start(),id=widget.multi.newId(),now=DateTime.now().toUtc();
+ stopTyping();
+ setState((){persisting=true;optimistic[id]={'id':id,'chat':chatId,'body':body,'pin':pin,'created_at':now.toIso8601String()};});
+ ChatTiming.painted('queued_frame',timer);
  try{
-   await widget.outbox.enqueue(chatId,body,widget.multi.newId(),pin);
-   if(!disposed){ChatTiming.painted('queued_frame',timer);if(input.text==original){input.clear();persistDraft();}}
+   await widget.outbox.enqueue(chatId,body,id,pin,composedAt:now);
+   if(!disposed){if(input.text==original){input.clear();persistDraft();}}
  }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось сохранить сообщение в очереди')));}
- finally{persisting=false;}
+ finally{if(mounted&&!disposed){setState((){optimistic.remove(id);persisting=false;});}else{persisting=false;}}
  }
  void scheduleExpiry(){
    expiry?.cancel();
@@ -834,9 +865,9 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    if(foreground==active)return;
    foreground=active;
    if(active){scheduleExpiry();unawaited(prepare());}
-   else{generation++;retry?.cancel();subscription?.close();subscription=null;connected=false;persistDraft();}
+   else{stopTyping();peerTypingExpiry?.cancel();peerTyping=false;generation++;retry?.cancel();subscription?.close();subscription=null;connected=false;persistDraft();}
  }
- @override void dispose(){disposed=true;WidgetsBinding.instance.removeObserver(this);expiry?.cancel();client.close();receipts?.cancel();widget.outbox.removeListener(observeQueue);scroll.dispose();widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();subscription?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
+ @override void dispose(){stopTyping();peerTypingExpiry?.cancel();disposed=true;WidgetsBinding.instance.removeObserver(this);expiry?.cancel();client.close();receipts?.cancel();widget.outbox.removeListener(observeQueue);scroll.dispose();widget.prefs.removeListener(appearanceChanged);transfer?.close(force:true);persistDraft();generation++;retry?.cancel();subscription?.close();input.dispose();verifiedRoster=null;messages.clear();super.dispose();}
  Widget messageBubble(Map<String,dynamic> m,ChatLook look){
   final own=m['sender_id']==widget.uid,prefs=widget.prefs;
   final textColor=look.textColor(own,prefs.accent,prefs.bubbleGradient);
@@ -847,7 +878,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
     if(m['legacy']==true)Text('Архив E2EE v1',style:TextStyle(color:textColor,fontSize:11)),
     if(own && m['status']!=null)Text(m['status'] as String,style:TextStyle(color:textColor,fontSize:11)),
     if(m['error']!=null)TextButton(onPressed:verifiedRoster==null?null:()=>widget.outbox.retryItem(m['id'],localPin!),child:const Text('Повторить')),
-    if(look.timestamps&&time!=null)Padding(padding:const EdgeInsets.only(top:3),child:Text(MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time)),style:TextStyle(color:textColor,fontSize:11))),
+    if(look.timestamps&&time!=null)Padding(padding:const EdgeInsets.only(top:3),child:Text(MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time),alwaysUse24HourFormat:true),style:TextStyle(color:textColor,fontSize:11))),
   ]))));
  }
  @override Widget build(BuildContext context){
@@ -864,7 +895,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
      ],
      Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[
        Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),
-       Text(verifiedRoster==null?'Подключение E2EE…':connected?(secret?'Секретный чат · ключи сверены':'E2EE'):'E2EE · подключение…',maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12)),
+       Text(peerTyping&&connected&&verifiedRoster!=null?'печатает…':verifiedRoster==null?'Подключение E2EE…':connected?(secret?'Секретный чат · ключи сверены':'E2EE'):'E2EE · подключение…',maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12)),
      ])),
    ])),
    actions:[
@@ -904,7 +935,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  );
  final Widget body;
  final blocked=accessDenied || verifiedRoster==null && (secret || candidateRoster!=null);
- final pending=<String,ChatRow>{for(final r in widget.outbox.items.where((i)=>i['chat']==chatId))r['id']:r,...accepted}.values;
+ final pending=<String,ChatRow>{...optimistic,for(final r in widget.outbox.items.where((i)=>i['chat']==chatId))r['id']:r,...accepted}.values;
  final received=messages.map((r)=>r['client_id']).toSet();
  final local=pending.where((r)=>!received.contains(r['id'])).map((r)=><String,dynamic>{...r,'local':true,'sender_id':widget.uid,
    'status':r['error']??(r['server_id']==null?'В очереди':'Отправлено')}).toList();
@@ -922,7 +953,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  })),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending&&verifiedRoster!=null,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send())),if(Platform.isAndroid)NexDictationButton(onPressed:draftReady&&!sending?dictate:null,color:composerText)]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:localPin==null||verifiedRoster==null||!draftReady?null:send,icon:const Icon(Icons.send)))])))
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onChanged:typingChanged,onSubmitted:(_)=>send())),if(Platform.isAndroid)NexDictationButton(onPressed:draftReady&&!sending?dictate:null,color:composerText)]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:localPin==null||verifiedRoster==null||!draftReady||persisting?null:send,icon:const Icon(Icons.send)))])))
  ]));
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
  return widget.embedded?Column(children:[bar,Expanded(child:content)]):Scaffold(appBar:bar,body:content);

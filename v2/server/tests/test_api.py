@@ -916,3 +916,27 @@ def test_account_delta_resume_rechecks_delivery_and_hidden_rows(api):
     with api.websocket_connect("/ws/account") as sock:
         sock.send_json({"token":bt,"sync":3})
         assert sock.receive()["type"] == "websocket.close"
+
+
+def test_ephemeral_typing_only_for_authorized_peer(api):
+    _, at = account("typingalice")
+    _, bt = account("typingbob")
+    _, ct = account("typingcarol")
+    for token in (at, bt, ct):
+        device(api, token)
+    chat = api.post("/chats", headers=auth(at), json={"username":"typingbob"}).json()["id"]
+    def subscribe(sock, token):
+        sock.send_json({"token":token,"sync":3,"typing":True})
+        assert sock.receive_json() == {"type":"ready","probe":True,"typing":True}
+        sock.send_json({"op":"subscribe","id":1,"chat":chat})
+        return sock.receive_json()
+    with api.websocket_connect("/ws/account") as alice, api.websocket_connect("/ws/account") as bob:
+        assert subscribe(alice,at)["type"] == "window"
+        assert subscribe(bob,bt)["type"] == "window"
+        with api.websocket_connect("/ws/account") as outsider:
+            assert subscribe(outsider,ct)["status"] == 404
+        alice.send_json({"op":"typing","id":1,"active":True})
+        assert bob.receive_json() == {"type":"typing","subscription":1,"chat":chat,"active":True}
+        alice.send_json({"op":"typing","id":1,"active":False})
+        assert bob.receive_json() == {"type":"typing","subscription":1,"chat":chat,"active":False}
+        assert api.get(f"/chats/{chat}/messages",headers=auth(bt)).json() == []

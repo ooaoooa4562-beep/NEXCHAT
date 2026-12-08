@@ -7,12 +7,12 @@ class ChatLook {
  final double spacing,wallpaperOpacity;
  final String font,direction;
  final bool timestamps,showAi,showQuick;
- const ChatLook({this.outgoing,this.incoming,this.background,this.gradientEnd,this.composer,this.radius,this.fontSize,this.spacing=4,this.wallpaperOpacity=1,this.font='system',this.direction='diagonal',this.timestamps=false,this.showAi=true,this.showQuick=true});
+ const ChatLook({this.outgoing,this.incoming,this.background,this.gradientEnd,this.composer,this.radius,this.fontSize,this.spacing=4,this.wallpaperOpacity=1,this.font='system',this.direction='diagonal',this.timestamps=true,this.showAi=true,this.showQuick=true});
  static int? color(dynamic v)=>v is int&&v>=0xff000000&&v<=0xffffffff?v:null;
  static double? number(dynamic v,double min,double max)=>v is num&&v.isFinite?v.toDouble().clamp(min,max).toDouble():null;
  factory ChatLook.fromJson(dynamic raw){
   final m=raw is Map?raw:const {};
-  return ChatLook(outgoing:color(m['outgoing']),incoming:color(m['incoming']),background:color(m['background']),gradientEnd:color(m['gradientEnd']),composer:color(m['composer']),radius:number(m['radius'],0,28),fontSize:number(m['fontSize'],12,26),spacing:number(m['spacing'],2,14)??4,wallpaperOpacity:number(m['wallpaperOpacity'],0,1)??1,font:const ['system','monospace','serif'].contains(m['font'])?m['font'] as String:'system',direction:const ['diagonal','horizontal','vertical'].contains(m['direction'])?m['direction'] as String:'diagonal',timestamps:m['timestamps']==true,showAi:m['showAi']!=false,showQuick:m['showQuick']!=false);
+  return ChatLook(outgoing:color(m['outgoing']),incoming:color(m['incoming']),background:color(m['background']),gradientEnd:color(m['gradientEnd']),composer:color(m['composer']),radius:number(m['radius'],0,28),fontSize:number(m['fontSize'],12,26),spacing:number(m['spacing'],2,14)??4,wallpaperOpacity:number(m['wallpaperOpacity'],0,1)??1,font:const ['system','monospace','serif'].contains(m['font'])?m['font'] as String:'system',direction:const ['diagonal','horizontal','vertical'].contains(m['direction'])?m['direction'] as String:'diagonal',timestamps:m['timestamps']!=false,showAi:m['showAi']!=false,showQuick:m['showQuick']!=false);
  }
  Map<String,dynamic> toJson()=>{'outgoing':outgoing,'incoming':incoming,'background':background,'gradientEnd':gradientEnd,'composer':composer,'radius':radius,'fontSize':fontSize,'spacing':spacing,'wallpaperOpacity':wallpaperOpacity,'font':font,'direction':direction,'timestamps':timestamps,'showAi':showAi,'showQuick':showQuick};
  ChatLook withValue(String name,dynamic value)=>ChatLook.fromJson({...toJson(),name:value});
