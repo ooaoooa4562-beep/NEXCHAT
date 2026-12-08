@@ -83,6 +83,29 @@ void main(){
     cache.forgetMemory();
     expect(await cache.load('pin'),isEmpty);
   });
+  test('Reopen cache is bounded and tied to the verified roster',()async{
+    final cache=ChatCache('warm','resume',memory:true);
+    final rows=<ChatRow>[
+      {'id':'ok','verified':true,'body':'text','expires_at':null},
+      {'id':'file','verified':true,'body':'file','file':'descriptor','expires_at':null},
+      {'id':'expiry','verified':true,'body':'text','expires_at':'2030-01-01'},
+      {'id':'bad','verified':false,'body':'text','expires_at':null},
+    ];
+    await cache.save('pin',rows);
+    expect(cache.peek()!.rows.single['id'],'ok');
+    final decoded={for(final row in rows)row['id'] as String:row};
+    final wire={for(final row in rows)row['id'] as String:<String,dynamic>{'body':'cipher','has_attachment':row['id']=='file'}};
+    cache.rememberWindow('pin',wire,decoded,{for(final id in wire.keys)id:'version'});
+    expect(cache.resume('wrong'),isNull);
+    final resumed=cache.resume('pin')!;
+    expect(resumed.versions.keys,['ok']);
+    resumed.decoded['ok']!['body']='changed';
+    expect(cache.resume('pin')!.decoded['ok']!['body'],'text');
+    cache.clearWindow();
+    expect(cache.resume('pin'),isNull);
+    cache.forgetMemory();
+    expect(cache.peek(),isNull);
+  });
   test('Two queued messages survive restart and a lost response without re-encryption',()async{
     final a=await makeDevice('alice','a1'),b=await makeDevice('bob','b1');
     final rows=[await entry(a),await entry(b)],multi=ReadyChat([]);

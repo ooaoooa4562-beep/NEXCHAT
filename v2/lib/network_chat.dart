@@ -137,7 +137,9 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    if(MediaQuery.sizeOf(context).width>=720){
      setState((){tab=0;telegram=false;selected=chat;});
    }else{
-     Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString()))).then((_){if(mounted&&showingList)unawaited(refresh());});
+     Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString())));
+     // The existing chat list stays mounted; its normal timer and explicit
+     // add/refresh actions update it, rather than a redundant request on pop.
    }
  }
  Future<void> debugReload() async {while(loading){await Future<void>.delayed(const Duration(milliseconds:100));if(!mounted)return;}await refresh();if(error!=null)throw StateError('Refresh failed');}
@@ -277,6 +279,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  bool accessDenied=false,resolvedSecret=false;
  bool get secret=>resolvedSecret || widget.chat['secret']==true;
  String? localPin;
+ String? previewPin;
  Future<void> _frames=Future.value();
  final client=http.Client();
  void observeQueue(){if(mounted&&!disposed)setState((){});}
@@ -287,7 +290,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
      if(pin==null||disposed)return;
      final rows=await cache.load(pin);
      if(!disposed&&!accessDenied&&!hasSnapshot && (candidateRoster==null || localPin==pin) && (keyError==null || candidateRoster==null)){
-       setState((){localPin=pin;messages=rows;});if(rows.isNotEmpty)ChatTiming.painted('cached_history',widget.opened);
+       setState((){previewPin=pin;messages=rows;});if(rows.isNotEmpty)ChatTiming.painted('cached_history',widget.opened);
      }
    }catch(_){}
  }
@@ -304,6 +307,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
      final response=await client.get(uri,headers:headers).timeout(const Duration(seconds:20));
      if(response.statusCode!=200)return;
      final rows=jsonDecode(response.body) as List;
+     if(disposed||verifiedRoster!=roster||messages.isEmpty||messages.first['id']!=first)return;
      final clear=await decodePage(rows,roster);
      if(disposed||verifiedRoster!=roster||messages.isEmpty||messages.first['id']!=first)return;
      final seen=messages.map((r)=>r['id']).toSet();
@@ -418,10 +422,17 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  widget.outbox.addListener(observeQueue);
  receipts=widget.outbox.acknowledgements.stream.listen((row){if(disposed||row['chat']!=chatId)return;
    if(!messages.any((m)=>m['client_id']==row['id']))setState(()=>accepted[row['id']]=row);});
- restoreDraft();restoreCache();prepare();}
+ if(!secret){
+   final preview=cache.peek();
+   if(preview!=null){previewPin=preview.pin;messages=preview.rows;ChatTiming.painted('cached_history',widget.opened);}
+ }
+ unawaited(restoreDraft());
+ if(messages.isEmpty)unawaited(restoreCache());
+ unawaited(prepare());
+ }
  Future<void> prepare() async {
  if(preparing||disposed||!foreground)return;
- setState((){preparing=true;keyError=null;verifiedRoster=null;candidateRoster=null;safetyCode=null;connected=false;});
+ setState((){preparing=true;keyError=null;verifiedRoster=null;localPin=null;candidateRoster=null;safetyCode=null;connected=false;});
  replyBaseline=false;generation++;retry?.cancel();subscription?.close();subscription=null;
  try{
   final device=widget.multi.device?['state']=='active'?widget.multi.device!:await widget.multi.register('NEXCHAT / ${Platform.operatingSystem}');
@@ -438,15 +449,25 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   final previous=await previousFuture;
   if(!mounted||disposed)return;
   accessDenied=false;
-  final stalePin=localPin!=null&&localPin!=fingerprint;
+  final stalePin=previewPin!=null&&previewPin!=fingerprint;
   setState((){if(stalePin){messages=[];older.clear();decoded.clear();wire.clear();rowVersions.clear();resumeKeys=null;window=[];hasSnapshot=false;}candidateRoster=roster;safetyCode=fingerprint;verifiedRoster=trusted?roster:null;localPin=trusted?fingerprint:null;
     if(!trusted){messages=[];older.clear();decoded.clear();wire.clear();rowVersions.clear();resumeKeys=null;window=[];keyError=previous==null?'Сверьте код секретного чата с собеседником.':'Состав устройств изменился. Перед отправкой сверьте новый код с собеседником.';}});
-  if(!trusted && !secret){await cache.save(fingerprint,[]);}
-  if(trusted && !disposed){widget.outbox.rememberRoster(chatId,roster);widget.outbox.wake();unawaited(connect());}
+  if(!trusted){cache.clearWindow();previewPin=null;if(!secret)await cache.save(fingerprint,[]);}
+  if(trusted && !disposed){
+    previewPin=fingerprint;
+    if(!secret&&!widget.outbox.connections.saver&&wire.isEmpty){
+      final warm=cache.resume(fingerprint);
+      if(warm!=null){
+        wire.addAll(warm.wire);decoded.addAll(warm.decoded);
+        rowVersions.addAll(warm.versions);resumeKeys=fingerprint;
+      }
+    }
+    widget.outbox.rememberRoster(chatId,roster);widget.outbox.wake();unawaited(connect());
+  }
  }catch(e){if(mounted&&!disposed){
     accessDenied=e is DeviceAccessException && [401,403,404].contains(e.status);
     setState((){keyError=e.toString();if(accessDenied){localPin=null;messages=[];older.clear();decoded.clear();wire.clear();rowVersions.clear();resumeKeys=null;}});
-    if(accessDenied){unawaited(cache.save('',[]).catchError((Object _){}));}
+    if(accessDenied){cache.clearWindow();previewPin=null;unawaited(cache.save('',[]).catchError((Object _){}));}
     if(!accessDenied && !secret && widget.chat['peer_id']!=null && verifiedRoster==null && messages.isEmpty){
       unawaited(restoreLegacy(generation));
     }
@@ -509,7 +530,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   if(frame is Map && frame['type']=='window'){
     if(frame['keys']!=safetyCode){
       setState((){verifiedRoster=null;localPin=null;connected=false;keyError='Изменились ключи. Проверяем устройства…';});
-      rowVersions.clear();resumeKeys=null;wire.clear();decoded.clear();older.clear();window=[];
+      cache.clearWindow();previewPin=null;rowVersions.clear();resumeKeys=null;wire.clear();decoded.clear();older.clear();window=[];
       generation++;subscription?.close();subscription=null;scheduleReconnect(prepare);return;
     }
     rows=frame['upserts'] as List;ids=(frame['ids'] as List).cast<String>();
@@ -574,13 +595,25 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   final pendingBefore=widget.outbox.items.where((m)=>m['chat']==chatId && sent.contains(m['id'])).toList();
   for(final item in pendingBefore){if(item['error']!=null){unawaited(widget.outbox.change((list)=>list.removeWhere((r)=>r['id']==item['id'])));}}
   setState((){hasOlder=older.isEmpty?ids.length>=(frame is Map?40:100):hasOlder;hasSnapshot=true;messages=[...older,...page];connected=true;accepted.removeWhere((id,_)=>sent.contains(id));});
-  if(!secret && localPin!=null)unawaited(cache.save(localPin!,page).catchError((Object _){}));
+  if(!secret && localPin!=null){
+    previewPin=localPin;
+    if(!widget.outbox.connections.saver&&resumeKeys==localPin){
+      // Only rows that survived duplicate checking can enter the resume cache.
+      final safeIds=page.where((r)=>r['verified']==true).map((r)=>r['id']).toSet();
+      cache.rememberWindow(localPin!,wire,decoded,Map.of(rowVersions)..removeWhere((id,_)=>!safeIds.contains(id)));
+    }else{cache.clearWindow();}
+    unawaited(cache.save(localPin!,page).catchError((Object _){}));
+  }
+  if(!hasOlder||older.isEmpty)ChatTiming.painted('history_synced',widget.opened);
   if(frame is Map){
     final incoming=page.where((m)=>m['sender_id']!=widget.uid && m['verified']==true && m['delivered']==false).map((m)=>m['id']).toList();
     if(incoming.isNotEmpty)unawaited(deliver(incoming));
   }
   scheduleExpiry();unawaited(maybeReply(page));widget.outbox.wake();
- }catch(_){if(!disposed&&attempt==generation){subscription?.close();subscription=null;reconnect(attempt);}}
+ }catch(_){if(!disposed&&attempt==generation){
+   cache.clearWindow();rowVersions.clear();resumeKeys=null;wire.clear();decoded.clear();window=[];
+   subscription?.close();subscription=null;reconnect(attempt);
+ }}
  }
  Future<void> deliver(List<dynamic> ids)async{
    try{await client.post(Uri.parse('$base$path/delivered'),headers:headers,body:jsonEncode({'ids':ids})).timeout(const Duration(seconds:15));}catch(_){}
@@ -591,6 +624,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  final peer=widget.chat['peer_id']?.toString()??roster.where((d)=>d['user_id']!=widget.uid).firstOrNull?['user_id']?.toString();
  final nonces=<String>{};
  for(final item in rows){
+  if(disposed)break;
   final m=Map<String,dynamic>.from(item as Map);
   final sender=m['sender_id'].toString();
   bool verified=false;String? clientId;
@@ -754,7 +788,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
      if(r.statusCode!=200)throw StateError('Действие недоступно');
      if(mounted && (action=='hide'||action=='remove')){
        setState((){messages.removeWhere((m)=>m['id']==message['id']);older.removeWhere((m)=>m['id']==message['id']);});
-       if(!secret&&localPin!=null)await cache.save(localPin!,messages);
+       cache.clearWindow();if(!secret&&localPin!=null)await cache.save(localPin!,messages);
      }
    }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось изменить сообщение')));}
  }
@@ -771,7 +805,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  }
  Future<void> send() async{
  final original=input.text,body=original.trim(),pin=localPin;
- if(body.isEmpty||persisting||pin==null||disposed)return;
+ if(body.isEmpty||persisting||pin==null||verifiedRoster==null||disposed)return;
  if(utf8.encode(body).length>widget.prefs.textLimit){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Сообщение слишком длинное')));return;}
  final timer=ChatTiming.start();persisting=true;
  try{
@@ -888,7 +922,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  })),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending&&verifiedRoster!=null,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[
- const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send())),if(Platform.isAndroid)NexDictationButton(onPressed:draftReady&&!sending?dictate:null,color:composerText)]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:localPin==null||!draftReady?null:send,icon:const Icon(Icons.send)))])))
+ const PopupMenuItem(value:'photo',child:Text('Фото из галереи')),if(Platform.isAndroid||Platform.isWindows)const PopupMenuItem(value:'voice',child:Text('Голосовое сообщение')),if(Platform.isAndroid)const PopupMenuItem(value:'video',child:Text('Видеосообщение')),if(widget.prefs.cameraCapture&&Platform.isAndroid)const PopupMenuItem(value:'camera',child:Text('Сделать фото')),const PopupMenuItem(value:'file',child:Text('Видео, музыка или документ'))]),Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:composerColor,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[if(look.showAi)NexAiButton(onPressed:draftReady&&!sending?editWithAi:null),Expanded(child:TextField(controller:input,enabled:draftReady&&!sending,maxLength:widget.prefs.textLimit,minLines:1,maxLines:5,style:TextStyle(color:composerText,fontFamily:look.family,fontSize:look.fontSize??widget.prefs.size),decoration:InputDecoration(hintText:'Сообщение',hintStyle:TextStyle(color:composerText.withValues(alpha:.65)),counterText:'',border:InputBorder.none,contentPadding:const EdgeInsets.symmetric(vertical:14,horizontal:4)),onSubmitted:(_)=>send())),if(Platform.isAndroid)NexDictationButton(onPressed:draftReady&&!sending?dictate:null,color:composerText)]))),if(look.showQuick)IconButton(tooltip:'Быстрые ответы',onPressed:draftReady?quickReplies:null,icon:const Icon(Icons.quickreply_outlined)),if(widget.prefs.premium)IconButton(tooltip:'NEXUS Premium эмодзи',onPressed:chooseEmoji,icon:const Icon(Icons.emoji_emotions_outlined)),Padding(padding:const EdgeInsets.only(right:6),child:IconButton.filled(onPressed:localPin==null||verifiedRoster==null||!draftReady?null:send,icon:const Icon(Icons.send)))])))
  ]));
  final content=Stack(children:[Positioned.fill(child:body),if(widget.prefs.frameMetrics&&!widget.embedded)Positioned(top:0,left:0,right:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]);
  return widget.embedded?Column(children:[bar,Expanded(child:content)]):Scaffold(appBar:bar,body:content);

@@ -184,7 +184,39 @@ class ChatCache {
   final String uid,chat;
   bool _memoryEnabled;
   String? _memoryRaw;
-  void forgetMemory(){_memoryEnabled=false;_memoryRaw=null;}
+  String? _persistedRaw;
+  ({String pin,List<ChatRow> rows})? _preview;
+  ({String pin,Map<String,ChatRow> wire,Map<String,ChatRow> decoded,Map<String,String> versions})? _window;
+  void forgetMemory(){_memoryEnabled=false;_memoryRaw=null;_persistedRaw=null;_preview=null;_window=null;}
+  ({String pin,List<ChatRow> rows})? peek(){
+    final p=_preview;
+    return p==null?null:(pin:p.pin,rows:p.rows.map((r)=>ChatRow.of(r)).toList());
+  }
+
+  // Only authenticated, non-expiring text messages. Attachment keys,
+  // secret chat windows, and unverified rows must not be retained here.
+  void rememberWindow(String pin,Map<String,ChatRow> wire,
+      Map<String,ChatRow> decoded,Map<String,String> versions){
+    if(!_memoryEnabled)return;
+    final w=<String,ChatRow>{},d=<String,ChatRow>{},v=<String,String>{};
+    var budget=128*1024;
+    for(final id in versions.keys.toList().reversed.take(40)){
+      final row=decoded[id],cipher=wire[id],version=versions[id];
+      if(row==null||cipher==null||version==null||row['verified']!=true||
+          row['file']!=null||cipher['has_attachment']==true||
+          !row.containsKey('expires_at')||row['expires_at']!=null)continue;
+      final size=(cipher['body']?.toString().length??0)+(row['body']?.toString().length??0);
+      if(size>budget)continue;
+      budget-=size;w[id]=ChatRow.of(cipher);d[id]=ChatRow.of(row);v[id]=version;
+    }
+    _window=(pin:pin,wire:w,decoded:d,versions:v);
+  }
+  ({Map<String,ChatRow> wire,Map<String,ChatRow> decoded,Map<String,String> versions})? resume(String pin){
+    final w=_window;
+    if(w==null||w.pin!=pin||w.versions.isEmpty)return null;
+    return (wire:w.wire.map((k,v)=>MapEntry(k,ChatRow.of(v))),decoded:w.decoded.map((k,v)=>MapEntry(k,ChatRow.of(v))),versions:Map.of(w.versions));
+  }
+  void clearWindow(){_window=null;}
   String get key=>'nexchat.history.cache.v1.$uid.$chat';
   static const store=SecureStore();
   static Future<void> _writes=Future.value();
@@ -197,12 +229,14 @@ class ChatCache {
     await store.delete(key:_index(uid));
   });
   Future<List<ChatRow>> load(String pin) async{
+    final preview=peek();
+    if(preview!=null)return preview.pin==pin?preview.rows:[];
     var raw=_memoryRaw;
     if(raw==null){
       await _writes;
       final disk=await store.read(key:key);
       if(_memoryEnabled){
-        _memoryRaw ??= disk ?? '';
+        if(_memoryRaw==null){_memoryRaw=disk??'';_persistedRaw=_memoryRaw;}
         raw=_memoryRaw;
       }else{
         raw=disk;
@@ -211,14 +245,21 @@ class ChatCache {
     if(raw==null||raw.isEmpty)return [];
     final data=jsonDecode(raw) as Map;
     if(data['pin']!=pin)return [];
-    return (data['rows'] as List).cast<ChatRow>();
+    final rows=(data['rows'] as List).cast<ChatRow>();
+    if(_memoryEnabled)_preview=(pin:pin,rows:rows.map((r)=>ChatRow.of(r)).toList());
+    return rows;
   }
   Future<void> save(String pin,List<ChatRow> rows) {
     final recent=rows.reversed.take(40).where((r)=>r['verified']==true && r['file']==null &&
       r.containsKey('expires_at') && r['expires_at']==null).toList().reversed.toList();
     final encoded=recent.isEmpty?'':jsonEncode({'pin':pin,'rows':recent});
-    if(_memoryEnabled)_memoryRaw=encoded;
+    if(_memoryEnabled){
+      _memoryRaw=encoded;
+      _preview=recent.isEmpty?null:(pin:pin,rows:recent.map((r)=>ChatRow.of(r)).toList());
+      if(recent.isEmpty||_window?.pin!=pin)_window=null;
+    }
     return serialize(()async{
+      if(_memoryEnabled&&_persistedRaw==encoded)return;
       final raw=await store.read(key:_index(uid));
       final chats=raw==null?<String>[]:(jsonDecode(raw) as List).cast<String>();
       if(recent.isEmpty){
@@ -229,6 +270,7 @@ class ChatCache {
         await store.write(key:key,value:encoded);
       }
       await store.write(key:_index(uid),value:jsonEncode(chats));
+      if(_memoryEnabled)_persistedRaw=encoded;
     });
   }
 }
