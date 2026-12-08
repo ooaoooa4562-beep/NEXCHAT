@@ -1,3 +1,4 @@
+import media_parts
 from typing import Literal
 import play_billing
 import os, hashlib, secrets, re, asyncio, logging
@@ -80,7 +81,8 @@ async def protect(request: Request, call_next):
     if not allowed(("http", ip, auth), 10 if auth else 180, 60):
         return JSONResponse({"detail":"Too many requests"}, status_code=429, headers={"Retry-After":"60"})
     upload = request.method == "POST" and (request.url.path in ("/profile/music","/stories") or re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments", request.url.path))
-    if request.method in ("POST","PUT","PATCH") and not upload:
+    media_chunk = request.method == "PUT" and re.fullmatch(r"/chats/[0-9a-fA-F-]{36}/attachments/[0-9a-fA-F-]{36}", request.url.path)
+    if request.method in ("POST","PUT","PATCH") and not upload and not media_chunk:
         size = 0
         chunks = []
         async for chunk in request.stream():
@@ -465,22 +467,80 @@ async def upload_attachment(chat: UUID, request: Request, credentials=Depends(be
         return await asyncio.to_thread(store_message, chat, envelope, token, bytes(packet[end:]))
 
 
+@app.put("/chats/{chat}/attachments/{transfer}")
+async def upload_part(chat: UUID, transfer: UUID, offset: int, total: int, request: Request, credentials=Depends(bearer)):
+    if not 0 <= offset < total <= 4 + MAX_ENVELOPE_BYTES + MAX_FILE_BYTES + FILE_OVERHEAD:
+        raise HTTPException(422, "Invalid transfer bounds")
+    if offset % media_parts.CHUNK or request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(422, "Invalid part")
+    if upload_slots.locked():
+        raise HTTPException(429, "Uploads busy")
+    token = credentials.credentials
+    async with upload_slots:
+        def authorize():
+            with db() as conn:
+                uid = identify(conn, token)
+                member(conn, uid, chat)
+                bound_device(conn, token, uid)
+                if not allowed(("file-parts", str(uid)), 100, 60):
+                    raise HTTPException(429, "Too many parts")
+                return uid
+        uid = await asyncio.to_thread(authorize)
+        size = min(total-offset, media_parts.CHUNK)
+        data = bytearray()
+        try:
+            async with asyncio.timeout(35):
+                async for block in request.stream():
+                    if len(data)+len(block) > size:
+                        raise HTTPException(413, "Part too large")
+                    data.extend(block)
+        except TimeoutError:
+            raise HTTPException(408, "Part timed out")
+        if len(data) != size:
+            raise HTTPException(422, "Incomplete part")
+        end, packet = await asyncio.to_thread(media_parts.append, (uid, digest(token), chat, transfer), offset, total, data)
+        if packet is None:
+            return {"offset":end}
+        split = 4 + int.from_bytes(packet[:4], "big")
+        if not 4 < split <= 4 + MAX_ENVELOPE_BYTES or not FILE_OVERHEAD < total-split <= MAX_FILE_BYTES+FILE_OVERHEAD:
+            raise HTTPException(422, "Invalid attachment frame")
+        try:
+            envelope = packet[4:split].decode()
+        except UnicodeError:
+            raise HTTPException(422, "Invalid envelope")
+        result = await asyncio.to_thread(store_message, chat, envelope, token, packet[split:], transfer)
+        return {"offset":end, **result}
+
+
 @app.get("/chats/{chat}/messages/{message_id}/attachment")
-def download_attachment(chat: UUID, message_id: UUID, credentials=Depends(bearer)):
+def download_attachment(chat: UUID, message_id: UUID, request: Request, credentials=Depends(bearer)):
     token = credentials.credentials
     with db() as conn:
         uid = identify(conn, token)
         member(conn, uid, chat)
         bound_device(conn, token, uid)
+        offset = 0
+        byte_range = request.headers.get("range")
+        if byte_range is not None:
+            match = re.fullmatch(r"bytes=(\d{1,9})-", byte_range)
+            if not match:
+                raise HTTPException(416,"Invalid range")
+            offset = int(match[1])
         row = conn.execute("""
-            SELECT a.ciphertext FROM message_attachments a JOIN messages m ON m.id=a.message_id
+            SELECT octet_length(a.ciphertext), substring(a.ciphertext from %s) FROM message_attachments a JOIN messages m ON m.id=a.message_id
             LEFT JOIN message_preferences p ON p.message_id=m.id AND p.user_id=%s
             WHERE m.chat_id=%s AND m.id=%s AND m.removed_at IS NULL AND NOT coalesce(p.hidden,false)
               AND (m.expires_at IS NULL OR m.expires_at>now())
-        """, (uid, chat, message_id)).fetchone()
+        """, (offset+1, uid, chat, message_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Attachment unavailable")
-        return Response(row[0], media_type="application/octet-stream")
+        size, content = row
+        if offset >= size:
+            raise HTTPException(416,"Invalid range")
+        headers = {"Accept-Ranges":"bytes"}
+        if byte_range is not None:
+            headers["Content-Range"] = f"bytes {offset}-{size-1}/{size}"
+        return Response(content, status_code=206 if byte_range else 200, headers=headers, media_type="application/octet-stream")
 
 
 @app.websocket("/ws/chats/{chat}")
@@ -616,7 +676,7 @@ async def account_realtime(ws: WebSocket):
         if not isinstance(token, str) or not 0 < len(token) <= 128:
             raise ValueError("Invalid token")
         await asyncio.to_thread(authorize_account_socket, token)
-        await emit({"type": "ready"})
+        await emit({"type": "ready", "probe": True})
         deadline, count = monotonic() + 60, 0
         while True:
             raw = await ws.receive_text()
@@ -629,6 +689,9 @@ async def account_realtime(ws: WebSocket):
             command = json.loads(raw)
             if not isinstance(command, dict):
                 raise ValueError("Invalid command")
+            if command == {"op":"ping"}:
+                await emit({"type":"pong"})
+                continue
             sid = command.get("id")
             if type(sid) is not int or not 0 < sid < 2**53:
                 raise ValueError("Invalid subscription")

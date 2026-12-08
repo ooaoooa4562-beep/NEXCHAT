@@ -85,9 +85,10 @@ void main(){
    final path='$url/chats/$chat';
    if(send){
      final sealed=await PrivateAttachment.seal('roundtrip.txt',document,chat);
-     final envelope=await multi.encrypt(await sealed.file.descriptor(),chat,roster);
+     final id=multi.newId();
+     final envelope=await multi.encrypt(await sealed.file.descriptor(),chat,roster,messageId:id);
      final client=HttpClient();
-     try{await uploadEncryptedFile(client,Uri.parse('$path/attachments'),token,envelope,sealed.ciphertext,(_){});}
+     try{await uploadMedia(client,Uri.parse('$path/attachments'),token,id,envelope,sealed.ciphertext,(_){},()=>false,(_,__){});}
      finally{client.close(force:true);}
    }else{
      final rows=jsonDecode((await http.get(Uri.parse('$path/messages'),headers:headers)).body) as List;
@@ -136,7 +137,11 @@ void main(){
   await waitFor(find.text('Остановить'));
   await tester.runAsync(()=>Future<void>.delayed(const Duration(seconds:2)));
   await tap(find.text('Остановить'));
-  await tap(find.text('Отправить зашифрованное сообщение'));
+  final sendRecording=find.widgetWithText(FilledButton,'Отправить зашифрованное сообщение');
+  await waitFor(sendRecording);
+  await waitFor(find.byElementPredicate((e)=>e.widget is FilledButton &&
+      (e.widget as FilledButton).onPressed!=null && sendRecording.evaluate().contains(e)));
+  await tap(sendRecording);
   const voice='🎙 Голосовое сообщение · Воспроизвести';
   await waitFor(find.text(voice));
   await back();await logout();

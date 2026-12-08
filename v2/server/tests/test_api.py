@@ -148,8 +148,29 @@ def test_private_chat_lifecycle(api):
     assert upload.status_code == 201, upload.text
     file_id = upload.json()["id"]
     download = f"{path}/{file_id}/attachment"
+    part = api.get(download,headers={**b,"Range":"bytes=15-"})
+    assert part.status_code == 206 and part.content == content[15:]
+    assert part.headers["Content-Range"] == "bytes 15-39/40"
+    assert api.get(download,headers={**b,"Range":"bytes=50-"}).status_code == 416
     assert api.get(download,headers=b).content == content
     assert api.get(download,headers=auth(ct)).status_code == 404
+    transfer = uuid4()
+    obj = json.loads(file_payload)
+    obj["id"] = str(transfer)
+    inner = main.canonical(obj)
+    signed = main.canonical({"v":2,"payload":inner,"sig":signature(key,["NEXCHAT/message/v2",chat,inner])}).encode()
+    blob = os.urandom(600000)
+    packet = len(signed).to_bytes(4,"big")+signed+blob
+    def put_part(user, start):
+        return api.put(f"/chats/{chat}/attachments/{transfer}",params={"offset":start,"total":len(packet)},
+                       headers={**user,"Content-Type":"application/octet-stream"},content=packet[start:start+524288])
+    assert put_part(a,0).json()=={"offset":524288}
+    assert put_part(a,0).json()=={"offset":524288}
+    assert put_part(b,524288).status_code==410
+    result = put_part(a,524288).json()
+    assert api.get(f"{path}/{result['id']}/attachment",headers=b).content==blob
+    assert put_part(a,0).is_success and put_part(a,524288).json()==result
+    assert api.put(f"{path}/{result['id']}",headers=a,json={"action":"remove"}).is_success
     assert api.put(f"{path}/{file_id}",headers=b,json={"action":"hide"}).is_success
     assert api.get(download,headers=b).status_code == 404
     assert api.get(download,headers=a).content == content
@@ -825,7 +846,9 @@ def test_account_socket_multiplex_and_membership(api):
     bc = api.post("/chats", headers=auth(bt), json={"username":"muxcarol"}).json()["id"]
     with api.websocket_connect("/ws/account") as sock:
         sock.send_json({"token": at, "sync": 3})
-        assert sock.receive_json() == {"type":"ready"}
+        assert sock.receive_json() == {"type":"ready","probe":True}
+        sock.send_json({"op":"ping"})
+        assert sock.receive_json()=={"type":"pong"}
         for sid, chat in [(1, ab), (2, ac), (3, bc)]:
             sock.send_json({"op":"subscribe", "id":sid, "chat":chat})
         frames = {frame["subscription"]:frame for frame in (sock.receive_json() for _ in range(3))}
@@ -857,7 +880,9 @@ def test_account_delta_resume_rechecks_delivery_and_hidden_rows(api):
     first,second = send(),send()
     def subscribe(sock, hint=None):
         sock.send_json({"token":bt,"sync":3})
-        assert sock.receive_json() == {"type":"ready"}
+        assert sock.receive_json() == {"type":"ready","probe":True}
+        sock.send_json({"op":"ping"})
+        assert sock.receive_json()=={"type":"pong"}
         command = {"op":"subscribe","id":1,"chat":chat}
         if hint is not None:
             command["resume"] = hint

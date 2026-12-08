@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -87,4 +88,82 @@ Future<Uint8List> boundedRead(Stream<List<int>> source, int limit) async {
     result.add(bytes);
   }
   return result.takeBytes();
+}
+
+/// Keep the same signed envelope and ciphertext across all retries.
+Future<void> uploadMedia(HttpClient client, Uri uri, String token, String id,
+    String envelope, Uint8List ciphertext, void Function(double) progress,
+    bool Function() cancelled, void Function(int, Duration) sample) async {
+  if (uri.scheme != 'https') throw StateError('Требуется HTTPS');
+  final header = utf8.encode(envelope);
+  if (header.length > 48000) throw const FormatException('Слишком большой конверт');
+  final prefix = ByteData(4)..setUint32(0,header.length);
+  final packet = Uint8List(4 + header.length + ciphertext.length)
+    ..setRange(0,4,prefix.buffer.asUint8List())
+    ..setRange(4,4+header.length,header)
+    ..setRange(4+header.length,4+header.length+ciphertext.length,ciphertext);
+  var offset=0, failures=0, restarts=0;
+  while(offset<packet.length && !cancelled()){
+    final end=(offset+512*1024).clamp(0,packet.length);
+    final clock=Stopwatch()..start();
+    final target=uri.replace(path:'${uri.path}/$id',queryParameters:{'offset':'$offset','total':'${packet.length}'});
+    try {
+      final request=await client.putUrl(target).timeout(const Duration(seconds:20));
+      request.followRedirects=false;
+      request.headers.set(HttpHeaders.authorizationHeader,'Bearer $token');
+      request.headers.contentType=ContentType.binary;
+      request.contentLength=end-offset;
+      request.add(Uint8List.sublistView(packet,offset,end));
+      final response=await request.close().timeout(const Duration(seconds:40));
+      final bytes=await boundedRead(response.timeout(const Duration(seconds:10)),4096);
+      if(response.statusCode==404 && offset==0){
+        await uploadEncryptedFile(client,uri,token,envelope,ciphertext,progress);
+        sample(packet.length,clock.elapsed);return;
+      }
+      if(response.statusCode==410 && offset>0 && restarts++<2){offset=0;continue;}
+      if(response.statusCode==408||response.statusCode==429||response.statusCode>=500)throw const SocketException('Повтор передачи');
+      if(response.statusCode!=200)throw StateError('Загрузка: HTTP ${response.statusCode}');
+      final result=jsonDecode(utf8.decode(bytes));
+      if(result is! Map||result['offset']!=end||(end==packet.length&&result['id'] is! String))throw const FormatException();
+      sample(end-offset,clock.elapsed);offset=end;failures=0;progress(offset/packet.length);
+      continue;
+    } on IOException {if(cancelled()||++failures>4)rethrow;}
+      on TimeoutException {if(cancelled()||++failures>4)rethrow;}
+    await Future<void>.delayed(Duration(seconds:1<<failures));
+  }
+  if(cancelled())throw const HttpException('Передача остановлена');
+}
+
+Future<Uint8List> downloadMedia(HttpClient client,Uri uri,String token,int size,
+    bool Function() cancelled,void Function(int,Duration) sample,void Function(double) progress) async {
+  if(uri.scheme!='https'||size<1||size>maxAttachmentBytes+28)throw const FormatException();
+  final buffer=Uint8List(size);
+  var offset=0;
+  for(var attempt=0;attempt<5&&!cancelled();attempt++){
+    try{
+      final request=await client.getUrl(uri).timeout(const Duration(seconds:20));
+      request.followRedirects=false;
+      request.headers.set(HttpHeaders.authorizationHeader,'Bearer $token');
+      if(offset>0)request.headers.set('Range','bytes=$offset-');
+      final clock=Stopwatch()..start();
+      final response=await request.close().timeout(const Duration(seconds:30));
+      if(response.statusCode==200){offset=0;}
+      else if(response.statusCode==206 && response.headers.value('Content-Range')=='bytes $offset-${size-1}/$size'){}
+      else if(response.statusCode>=500){await response.drain<void>().timeout(const Duration(seconds:15));throw const SocketException('Сервер недоступен');}
+      else{throw StateError('Файл недоступен');}
+      final start=offset;
+      try{
+        await for(final block in response.timeout(const Duration(seconds:30))){
+          if(cancelled()||offset+block.length>size)throw const FormatException();
+          buffer.setRange(offset,offset+block.length,block);offset+=block.length;
+          progress(offset/size);
+        }
+      }finally{if(offset>start)sample(offset-start,clock.elapsed);}
+      if(offset==size)return buffer;
+    }on IOException{if(attempt==4)rethrow;}
+     on TimeoutException{if(attempt==4)rethrow;}
+    if(offset==size)return buffer;
+    if(!cancelled())await Future<void>.delayed(Duration(seconds:1<<attempt));
+  }
+  throw const HttpException('Загрузка прервана');
 }

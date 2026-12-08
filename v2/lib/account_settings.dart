@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 import 'local_lock.dart';
+import 'network_monitor.dart';
 import 'chat_preferences.dart';
 import 'privacy_settings.dart';
 import 'profile_music.dart';
@@ -21,12 +22,13 @@ import 'personal_channel.dart';
 class AccountSettings extends StatefulWidget {
   final Map<String,dynamic> profile;
   final String token, base;
+  final NetworkMonitor monitor;
   final ChatPrefs prefs;
   final PlayBilling billing;
   final List<dynamic> chats;
   final VoidCallback toggleTheme;
   final Future<void> Function() reloadChats,clearChats,addContact;
-  const AccountSettings({super.key,required this.billing,required this.profile,required this.token,required this.base,required this.prefs,required this.chats,required this.toggleTheme,required this.reloadChats,required this.clearChats,required this.addContact});
+  const AccountSettings({super.key,required this.monitor,required this.billing,required this.profile,required this.token,required this.base,required this.prefs,required this.chats,required this.toggleTheme,required this.reloadChats,required this.clearChats,required this.addContact});
   @override State<AccountSettings> createState()=>_AccountSettingsState();
 }
 class _AccountSettingsState extends State<AccountSettings> {
@@ -140,6 +142,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     if(error!=null)Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
     if(busy)const LinearProgressIndicator(),
     if(widget.prefs.experimental)Card(child:ListTile(leading:const Icon(Icons.science_outlined),title:const Text('Экспериментальные настройки'),subtitle:const Text('Меню отладки'),onTap:openDebug)),
+    ListTile(leading:const Icon(Icons.network_check),title:const Text('Network Monitor'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>NetworkPanel(widget.monitor)))),
     VersionFooter(onDebug:openDebug),
   ]));
 }

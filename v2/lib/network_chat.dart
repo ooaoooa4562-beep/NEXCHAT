@@ -37,6 +37,20 @@ class NetworkHome extends StatefulWidget {
  @override State<NetworkHome> createState()=>_NetworkHomeState();
 }
 class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
+ StreamSubscription<dynamic>? networkEvents;
+ Object? networkHandle;
+ bool systemSaver=false,metered=false;
+ bool get saving=>prefs.saver || systemSaver;
+ void routeEvent(dynamic event){
+   if(!mounted || event is! Map)return;
+   final m=outbox.connections.monitor,route=event['route'] as String?;
+   final changed=m.route!=null && (route!=m.route || networkHandle!=event['generation']);
+   if(!changed && route==m.route && systemSaver==(event['saver']==true) && metered==(event['metered']==true))return;
+   networkHandle=event['generation'];m.route=route;systemSaver=event['saver']==true;metered=event['metered']==true;
+   outbox.connections.configure(saving:saving,disconnected:route=='offline',routeChanged:changed);
+   preferenceChanged();
+   if(changed && foreground && route!='offline'){outbox.wake();unawaited(refresh());}
+ }
  bool foreground=true;
  Stopwatch? openedChat;
  String? chatListResponse; DateTime? premiumChecked;
@@ -51,9 +65,9 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  Future<void> registerDevice() async {final device=await multi.register('NEXCHAT / ${Platform.operatingSystem}');if(mounted&&foreground&&device['state']=='active')outbox.connections.warm();}
  Future<void> deviceSettings() async {await Navigator.push(context,MaterialPageRoute(builder:(_)=>DeviceSettings(multi:multi)));if(mounted)setState(()=>selected=null);}
  String folder='Все чаты';
- void preferenceChanged(){if(!mounted)return;timer?.cancel();if(foreground)timer=Timer.periodic(Duration(seconds:prefs.saver?30:10),(_)=>refresh());setState((){});}
+ void preferenceChanged(){if(!mounted)return;final cm=outbox.connections;if(cm.saver!=saving)cm.configure(saving:saving,disconnected:cm.offline,routeChanged:false);outbox.pauseTransfers(!foreground||cm.offline);timer?.cancel();if(foreground&&!cm.offline)timer=Timer.periodic(Duration(seconds:saving?30:10),(_)=>refresh());setState((){});}
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
- @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);outbox=ChatOutbox(multi);unawaited(outbox.start().catchError((Object _){}));registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());billing=PlayBilling(prefs,base,widget.token);unawaited(billing.start());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});refresh();preferenceChanged();}
+ @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);outbox=ChatOutbox(multi);unawaited(outbox.start().catchError((Object _){}));registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());billing=PlayBilling(prefs,base,widget.token);unawaited(billing.start());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});if(Platform.isAndroid)networkEvents=const EventChannel('nexchat/network').receiveBroadcastStream().listen(routeEvent,onError:(Object _){});refresh();preferenceChanged();}
  @override void didChangeAppLifecycleState(AppLifecycleState state){
    if(state==AppLifecycleState.inactive)return;
    final active=state==AppLifecycleState.resumed;
@@ -62,11 +76,11 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    if(!active)outbox.connections.suspend();
    if(active){outbox.connections.resume();if(multi.device?['state']=='active')outbox.connections.warm();unawaited(refresh());outbox.wake();}
  }
- @override void dispose(){WidgetsBinding.instance.removeObserver(this);timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
+ @override void dispose(){WidgetsBinding.instance.removeObserver(this);networkEvents?.cancel();timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
  Future<void> refresh() async {
- if(loading)return;loading=true;
+ if(loading||!foreground||outbox.connections.offline)return;loading=true;
  if(foreground&&multi.device?['state']=='active')outbox.connections.warm();
- try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');if(foreground)unawaited(outbox.warmHistory(chats));}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
+ try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');if(foreground&&!saving&&!metered)unawaited(outbox.warmHistory(chats));}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
  }
  Future<void> add() async {
  String name='';bool secret=false;
@@ -84,7 +98,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  void open(Map<String,dynamic> chat){openedChat=ChatTiming.start();if(MediaQuery.sizeOf(context).width>=720){setState(()=>selected=chat);}else{Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString())));}}
  Future<void> debugReload() async {while(loading){await Future<void>.delayed(const Duration(milliseconds:100));if(!mounted)return;}await refresh();if(error!=null)throw StateError('Refresh failed');}
  Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];chatListResponse=null;selected=null;});outbox.clearHistoryMemory();await ChatCache.clearAccount(widget.profile['id'].toString());await debugReload();}
- Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add)));if(updated!=null&&mounted){if(updated['account_removed']==true){await widget.logout();}else{setState(()=>widget.profile.addAll(updated));}}}
+ Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(monitor:outbox.connections.monitor,billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add)));if(updated!=null&&mounted){if(updated['account_removed']==true){await widget.logout();}else{setState(()=>widget.profile.addAll(updated));}}}
  Widget list(){
  final tabs=['Все чаты',...prefs.folders.keys,'Архив'];
  if(!tabs.contains(folder))folder='Все чаты';
@@ -523,7 +537,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
        recorded=await Navigator.push<CapturedMessage>(context,MaterialPageRoute(builder:(_)=>MessageCapture(prefs:widget.prefs,video:capture=='video')));
        if(recorded==null||!mounted)return;
      }else if(photo){
-       chosen=await ImagePicker().pickImage(source:camera?ImageSource.camera:ImageSource.gallery,maxWidth:1920,maxHeight:1920,imageQuality:80);
+       chosen=await ImagePicker().pickImage(source:camera?ImageSource.camera:ImageSource.gallery,maxWidth:widget.outbox.connections.saver?1280:1920,maxHeight:widget.outbox.connections.saver?1280:1920,imageQuality:widget.outbox.connections.saver?68:80);
      }else{
        final pick=await FilePicker.platform.pickFiles(withData:false);
        if(pick!=null)chosen=pick.xFiles.single;
@@ -535,14 +549,16 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
      final sealed=await PrivateAttachment.seal(recorded?.name??chosen!.name,bytes,chatId);
      final fresh=await widget.multi.roster(chatId);
      if(!await widget.multi.trusted(chatId,fresh)){await prepare();return;}
-     final envelope=await widget.multi.encrypt(await sealed.file.descriptor(),chatId,fresh);
+     final id=widget.multi.newId();
+     final envelope=await widget.multi.encrypt(await sealed.file.descriptor(),chatId,fresh,messageId:id);
      if(!mounted||disposed)return;
      setState(()=>progress=0);
-     await uploadEncryptedFile(client,Uri.parse('$base$path/attachments'),widget.token,envelope,sealed.ciphertext,
-       (value){if(mounted)setState(()=>progress=value);}).timeout(const Duration(seconds:90));
+     await uploadMedia(client,Uri.parse('$base$path/attachments'),widget.token,id,envelope,sealed.ciphertext,
+       mediaProgress,()=>disposed,(n,d)=>widget.outbox.connections.monitor.transfer(n,d,upload:true));
    }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Вложение не отправлено. $e')));}
    finally{client.close(force:true);transfer=null;if(mounted)setState((){sending=false;progress=null;});}
  }
+ void mediaProgress(double value){if(mounted && (progress==null || value==1 || (progress!-value).abs()>=.025))setState(()=>progress=value);}
  Future<void> download(Map<String,dynamic> message) async {
    final file=message['file'] as PrivateAttachment?;
    if(file==null || sending)return;
@@ -551,13 +567,8 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    transfer=client;
    try{
      final uri=Uri.parse('$base$path/messages/${message['id']}/attachment');
-     if(uri.scheme!='https')throw StateError('Требуется HTTPS');
-     final request=await client.getUrl(uri);
-     request.followRedirects=false;
-     request.headers.set(HttpHeaders.authorizationHeader,'Bearer ${widget.token}');
-     final response=await request.close().timeout(const Duration(seconds:30));
-     if(response.statusCode!=200)throw StateError('Файл недоступен');
-     final bytes=await boundedRead(response,file.size+28).timeout(const Duration(seconds:90));
+     final bytes=await downloadMedia(client,uri,widget.token,file.size+28,()=>disposed,
+         (n,d)=>widget.outbox.connections.monitor.transfer(n,d,upload:false),mediaProgress);
      final clear=await file.open(bytes,chatId);
      if(!mounted)return;
      if(widget.prefs.premium&&Platform.isAndroid&&RegExp(r'\.mp4$',caseSensitive:false).hasMatch(file.name)){
@@ -579,7 +590,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
        await FilePicker.platform.saveFile(dialogTitle:'Сохранить расшифрованный файл',fileName:file.name,bytes:clear);
      }
    }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось проверить или сохранить файл')));}
-   finally{client.close(force:true);transfer=null;if(mounted)setState(()=>sending=false);}
+   finally{client.close(force:true);transfer=null;if(mounted)setState((){sending=false;progress=null;});}
  }
  Future<void> messageMenu(Map<String,dynamic> message) async {
    final own=message['sender_id']==widget.uid;

@@ -14,6 +14,7 @@ import java.io.File
 import java.nio.ByteBuffer
 
 class MainActivity : FlutterActivity() {
+    private lateinit var networkEvents: NetworkEvents
     private var speechResult: MethodChannel.Result? = null
     private val speechRequest = 4917
 
@@ -37,11 +38,20 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         speechResult?.error("ACTIVITY_CLOSED", "Speech recognition interrupted", null)
         speechResult = null
+        if (::networkEvents.isInitialized) networkEvents.onCancel(null)
         super.onDestroy()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "nexchat/traffic").setMethodCallHandler { call, result ->
+            if (call.method == "snapshot") {
+                val uid = android.os.Process.myUid()
+                result.success(listOf(android.net.TrafficStats.getUidRxBytes(uid), android.net.TrafficStats.getUidTxBytes(uid)))
+            } else result.notImplemented()
+        }
+        networkEvents = NetworkEvents(applicationContext)
+        io.flutter.plugin.common.EventChannel(flutterEngine.dartExecutor.binaryMessenger, "nexchat/network").setStreamHandler(networkEvents)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "nexchat/speech").setMethodCallHandler { call, result ->
             if (call.method != "recognize") {
                 result.notImplemented()

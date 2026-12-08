@@ -120,15 +120,17 @@ class ChatOutbox extends ChangeNotifier {
   Future<void> update(String id,ChatRow fields)=>change((rows){
     for(final row in rows){if(row['id']==id)row.addAll(fields);}
   });
+  bool paused=false;
+  void pauseTransfers(bool value){if(paused==value)return;paused=value;if(value){retry?.cancel();}else{wake();}}
   void wake(){
-    if(stopped||draining||items.every((r)=>r['error']!=null))return;
+    if(stopped||paused||draining||items.every((r)=>r['error']!=null))return;
     retry?.cancel();unawaited(_drain());
   }
   Future<void> _drain()async{
     draining=true;
     final rosters=<String,List<ChatRow>>{};
     try{
-      while(!stopped){
+      while(!stopped&&!paused){
         final item=items.where((r)=>r['error']==null).firstOrNull;
         if(item==null)break;
         final id=item['id'] as String,chat=item['chat'] as String;
@@ -162,7 +164,7 @@ class ChatOutbox extends ChangeNotifier {
     }catch(_){failures=(failures+1).clamp(1,5);}
     finally{
       draining=false;
-      if(!stopped&&items.any((r)=>r['error']==null))retry=Timer(Duration(seconds:1<<failures),wake);
+      if(!stopped&&!paused&&items.any((r)=>r['error']==null))retry=Timer(Duration(seconds:1<<failures),wake);
     }
   }
   Future<void> retryItem(String id,String pin) async{
