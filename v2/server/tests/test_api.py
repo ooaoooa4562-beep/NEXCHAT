@@ -940,3 +940,38 @@ def test_ephemeral_typing_only_for_authorized_peer(api):
         alice.send_json({"op":"typing","id":1,"active":False})
         assert bob.receive_json() == {"type":"typing","subscription":1,"chat":chat,"active":False}
         assert api.get(f"/chats/{chat}/messages",headers=auth(bt)).json() == []
+
+
+def test_saved_chat_is_unique_private_and_supports_single_device_ciphertext(api):
+    owner, token = account("savedowner")
+    other, outsider = account("savedother")
+    sender, key = device(api, token)
+    device(api, outsider)
+    headers = auth(token)
+    assert api.get("/chats", headers=headers).json() == []
+    rows = api.get("/chats?include_saved=true", headers=headers).json()
+    assert len(rows) == 1 and rows[0]["saved_chat"] and rows[0]["peer_id"] == owner
+    chat = rows[0]["id"]
+    assert api.get("/chats?include_saved=true", headers=headers).json()[0]["id"] == chat
+    assert api.get("/chats", headers=headers).json() == []
+    assert api.get("/chats?include_saved=true", headers=auth(outsider)).json()[0]["id"] != chat
+    path = f"/chats/{chat}"
+    roster = api.get(path+"/devices", headers=headers).json()
+    assert len(roster) == 1 and roster[0]["chat_saved"] and roster[0]["user_id"] == owner
+    assert api.get(path+"/devices", headers=auth(outsider)).status_code == 404
+    logical = str(uuid4())
+    box = main.canonical({"v":1,"n":b64(os.urandom(12)),"t":b64(os.urandom(16)),"c":b64(os.urandom(8))})
+    payload = main.canonical({"id":logical,"sender":sender["id"],"boxes":{sender["id"]:box}})
+    envelope = main.canonical({"v":2,"payload":payload,"sig":signature(key,["NEXCHAT/message/v2",chat,payload])})
+    body = {"body":envelope,"retry_id":logical}
+    sent = api.post(path+"/messages",headers=headers,json=body)
+    assert sent.status_code == 201, sent.text
+    assert api.post(path+"/messages",headers=headers,json=body).json() == sent.json()
+    assert api.get(path+"/messages",headers=headers).json()[0]["body"] == envelope
+    assert api.get(path+"/messages",headers=auth(outsider)).status_code == 404
+    assert api.post(path+"/messages",headers=auth(outsider),json=body).status_code == 404
+    with api.websocket_connect("/ws/account") as ws:
+        ws.send_json({"token":token,"sync":3})
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"op":"subscribe","id":1,"chat":chat})
+        assert ws.receive_json()["ids"] == [sent.json()["id"]]

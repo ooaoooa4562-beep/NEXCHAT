@@ -262,12 +262,28 @@ def secret_direct(data:Direct, credentials=Depends(bearer)):
     # A dedicated URL also makes an older backend reject this operation.
     return direct(data.model_copy(update={"secret":True}),credentials)
 
+def ensure_saved_chat(conn, uid):
+    existing = conn.execute("SELECT id FROM chats WHERE saved_owner=%s", (uid,)).fetchone()
+    if existing:
+        return existing[0]
+    # The unique owner index makes simultaneous first logins idempotent.
+    chat = conn.execute("INSERT INTO chats(title,saved_owner) VALUES ('Избранное',%s) "
+                        "ON CONFLICT(saved_owner) DO NOTHING RETURNING id", (uid,)).fetchone()
+    if chat is None:
+        chat = conn.execute("SELECT id FROM chats WHERE saved_owner=%s", (uid,)).fetchone()
+    conn.execute("INSERT INTO chat_members(chat_id,user_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+                 (chat[0],uid))
+    return chat[0]
+
+
 @app.get("/chats")
-def chats(credentials=Depends(bearer)):
+def chats(credentials=Depends(bearer), include_saved: bool = False):
     with db() as conn:
         uid=identify(conn,credentials.credentials)
+        if include_saved:
+            ensure_saved_chat(conn,uid)
         with conn.cursor(row_factory=dict_row) as cur:
-            return cur.execute("SELECT c.id,c.secret,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.bio END AS bio,u.id AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s ORDER BY c.created_at DESC",(uid,)).fetchall()
+            return cur.execute("SELECT c.id,c.secret,c.saved_owner IS NOT NULL AS saved_chat,coalesce(c.title,nullif(trim(concat_ws(' ',u.first_name,u.last_name)),''),u.username,'Chat') AS title,CASE WHEN u.avatar_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.avatar END AS avatar,CASE WHEN u.bio_visibility IN ('all','chats') AND NOT EXISTS (SELECT 1 FROM blocked_users b WHERE (b.owner_id,b.target_id) IN ((u.id,m.user_id),(m.user_id,u.id))) THEN u.bio END AS bio,coalesce(c.saved_owner,u.id) AS peer_id,u.username AS username FROM chats c JOIN chat_members m ON m.chat_id=c.id LEFT JOIN chat_members o ON o.chat_id=c.id AND o.user_id<>m.user_id LEFT JOIN users u ON u.id=o.user_id WHERE m.user_id=%s AND (c.saved_owner IS NULL OR (%s AND c.saved_owner=m.user_id)) ORDER BY (c.saved_owner IS NOT NULL) DESC,c.created_at DESC",(uid,include_saved)).fetchall()
 def history_access(conn, token, chat):
     # Preserve the existing 401 -> 404 -> 403 precedence in one round trip.
     row = conn.execute("""
@@ -396,8 +412,9 @@ def store_message(chat, envelope, token, attachment=None, retry_id=None):
         member(conn,uid,chat)
         others=conn.execute("SELECT u.id,u.message_permission FROM users u JOIN chat_members m ON m.user_id=u.id WHERE m.chat_id=%s AND u.id<>%s",(chat,uid)).fetchall()
         if any(blocked(conn,uid,o[0]) or o[1]=="none" for o in others): raise HTTPException(403,"Messaging unavailable")
-        if len(others)!=1: raise HTTPException(409,"Direct chats only")
-        for owner in sorted([str(uid),str(others[0][0])]):
+        saved_chat = not others and conn.execute("SELECT 1 FROM chats WHERE id=%s AND saved_owner=%s", (chat,uid)).fetchone() is not None
+        if not saved_chat and len(others)!=1: raise HTTPException(409,"Direct chats only")
+        for owner in sorted({str(uid), *[str(o[0]) for o in others]}):
             lock_devices(conn,owner)
         device=bound_device(conn,token,uid)
         if retry_id is not None:
@@ -409,7 +426,7 @@ def store_message(chat, envelope, token, attachment=None, retry_id=None):
                     return {"id":str(previous[0])}
                 raise HTTPException(409,"Encrypted message ID already used")
         roster=active_roster(conn,chat)
-        mid=validate_multi(envelope,chat,device,roster, max_plain=5600 if premium_active(conn,uid) else 2800)
+        mid=validate_multi(envelope,chat,device,roster, max_plain=5600 if premium_active(conn,uid) else 2800, saved_chat=saved_chat)
         if retry_id is not None and mid != retry_id: raise HTTPException(422,"Mismatched encrypted message ID")
         row=conn.execute("INSERT INTO messages(chat_id,sender_id,body,e2ee_sender_device,e2ee_message_id,expires_at) VALUES (%s,%s,%s,%s,%s,(SELECT CASE WHEN auto_delete_seconds>0 THEN now()+auto_delete_seconds*interval '1 second' END FROM chats WHERE id=%s)) ON CONFLICT DO NOTHING RETURNING id",(chat,uid,envelope,device["id"],mid,chat)).fetchone()
         if not row: raise HTTPException(409,"Duplicate encrypted message")
@@ -1200,10 +1217,10 @@ def chat_devices(chat:UUID,credentials=Depends(bearer)):
         uid=identify(conn,token)
         member(conn,uid,chat)
         bound_device(conn,token,uid)
-        mode = conn.execute("SELECT secret FROM chats WHERE id=%s",(chat,)).fetchone()[0]
-        return [{**d,"chat_secret":mode} for d in active_roster(conn,chat)]
+        mode, saved_owner = conn.execute("SELECT secret,saved_owner FROM chats WHERE id=%s",(chat,)).fetchone()
+        return [{**d,"chat_secret":mode,**({"chat_saved":True} if saved_owner == uid else {})} for d in active_roster(conn,chat)]
 
-def validate_multi(body,chat,device,roster,max_plain=2800):
+def validate_multi(body,chat,device,roster,max_plain=2800,saved_chat=False):
     try:
         outer=json.loads(body)
         if type(outer) is not dict or set(outer)!={"v","payload","sig"} or type(outer["v"]) is not int or outer["v"]!=2 or not isinstance(outer["payload"],str): raise ValueError()
@@ -1212,7 +1229,8 @@ def validate_multi(body,chat,device,roster,max_plain=2800):
         mid=UUID(p["id"])
         if str(mid)!=p["id"]: raise ValueError()
         expected={str(r["id"]) for r in roster}
-        if len({r["user_id"] for r in roster})!=2 or not isinstance(p["boxes"],dict) or set(p["boxes"])!=expected: raise HTTPException(409,"Device list changed")
+        owners = {r["user_id"] for r in roster}
+        if (owners != {device["user_id"]} if saved_chat else len(owners)!=2) or not isinstance(p["boxes"],dict) or set(p["boxes"])!=expected: raise HTTPException(409,"Device list changed")
         for box in p["boxes"].values():
             if not isinstance(box,str): raise ValueError()
             validate_envelope(box)

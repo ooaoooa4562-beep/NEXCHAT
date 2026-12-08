@@ -25,6 +25,14 @@ Future<Map<String,dynamic>> entry(TestDevice d) async=>{'id':d.device!['id'],'us
 void main(){
  TestWidgetsFlutterBinding.ensureInitialized();
  setUp(()=>FlutterSecureStorage.setMockInitialValues({}));
+ test('Saved messages encrypt and decrypt on one own device',()async{
+   final a=await makeDevice('saved','a1');
+   final rows=[{...await entry(a),'chat_saved':true}];
+   expect(await a.establish('saved-chat',rows,secret:false),isTrue);
+   final envelope=await a.encrypt('private note','saved-chat',rows);
+   expect(envelope,isNot(contains('private note')));
+   expect(await a.decrypt(envelope,'saved-chat','saved',rows),'private note');
+ });
  test('All verified devices get individual signed ciphertext; later devices cannot read earlier messages',()async{
   final a=await makeDevice('alice','a1'),a2=await makeDevice('alice','a2'),b=await makeDevice('bob','b1'),newDevice=await makeDevice('bob','b2');
   final rows=[await entry(a),await entry(a2),await entry(b)];

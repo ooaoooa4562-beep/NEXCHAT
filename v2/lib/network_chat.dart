@@ -117,7 +117,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  Future<void> refresh() async {
  if(loading||!foreground||outbox.connections.offline)return;loading=true;
  if(foreground&&multi.device?['state']=='active')outbox.connections.warm();
- try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');if(foreground&&!saving&&!metered&&showingList)unawaited(outbox.warmHistory(chats));}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
+ try{final r=await chatApiClient.get(Uri.parse('$base/chats?include_saved=true'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');if(foreground&&!saving&&!metered&&showingList)unawaited(outbox.warmHistory(chats));}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
  }
  Future<void> add() async {
  String name='';bool secret=false;
@@ -146,6 +146,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];chatListResponse=null;selected=null;});outbox.clearHistoryMemory();await ChatCache.clearAccount(widget.profile['id'].toString());await debugReload();}
  Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(monitor:outbox.connections.monitor,billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add,openDevices:deviceSettings,allowLogout:true)));if(updated!=null&&mounted){if(updated['account_removed']==true||updated['logout']==true){await widget.logout();}else{setState(()=>widget.profile.addAll(updated));}}}
  Widget avatar(dynamic c){
+   if(c['saved_chat']==true)return CircleAvatar(radius:24,backgroundColor:prefs.accent,child:const Icon(Icons.bookmark,color:Colors.white));
    final raw=c['avatar'];
    ImageProvider? image;
    if(raw is String&&raw.isNotEmpty){
@@ -164,9 +165,11 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    if(!tabs.contains(folder))folder='Все чаты';
    final shown=chats.where((c){
      final id=c['id'].toString();
+     if(c['saved_chat']==true)return folder=='Все чаты'&&matchesQuery(c);
      return matchesQuery(c)&&(folder=='Архив'?prefs.archived.contains(id):!prefs.archived.contains(id)&&(folder=='Все чаты'||(prefs.folders[folder]?.contains(id)??false)));
    }).toList();
-   shown.sort((a,b)=>(prefs.pinned.contains(b['id'].toString())?1:0).compareTo(prefs.pinned.contains(a['id'].toString())?1:0));
+   int priority(dynamic c)=>c['saved_chat']==true?2:prefs.pinned.contains(c['id'].toString())?1:0;
+   shown.sort((a,b)=>priority(b).compareTo(priority(a)));
    return Column(children:[
      if(searching)searchField(),
      if(!searching)StoryStrip(api:StoriesApi(ProfileApi(base,widget.token)),reply:replyToStory,saver:saving),
@@ -185,14 +188,14 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
            if(!searching)TextButton(onPressed:add,child:const Text('Начать переписку'))
          ]));
          final c=shown[index];
-         return Dismissible(key:ValueKey(c['id']),direction:DismissDirection.endToStart,
+         return Dismissible(key:ValueKey(c['id']),direction:c['saved_chat']==true?DismissDirection.none:DismissDirection.endToStart,
            confirmDismiss:(_)async{prefs.applySwipe(c['id'].toString());return false;},
            background:Container(color:prefs.accent,alignment:Alignment.centerRight,padding:const EdgeInsets.all(16),child:Icon(prefs.swipe=='archive'?Icons.archive:Icons.push_pin,color:Colors.white)),
            child:ListTile(contentPadding:const EdgeInsets.symmetric(horizontal:16,vertical:3),
              dense:prefs.compact,leading:avatar(c),
              title:Text("${c['secret']==true?'🔒 ':''}${c['title']}",maxLines:1,overflow:TextOverflow.ellipsis,style:prefs.bold?const TextStyle(fontWeight:FontWeight.bold):null),
-             subtitle:Text('@${c['username']??''}',maxLines:1,overflow:TextOverflow.ellipsis),
-             trailing:prefs.pinned.contains(c['id'].toString())?const Icon(Icons.push_pin,size:16):null,
+             subtitle:Text(c['saved_chat']==true?'Ваши сообщения и файлы':'@${c['username']??''}',maxLines:1,overflow:TextOverflow.ellipsis),
+             trailing:c['saved_chat']==true||prefs.pinned.contains(c['id'].toString())?const Icon(Icons.push_pin,size:16):null,
              onTap:()=>open(Map<String,dynamic>.from(c))));
        })))
    ]);
@@ -201,7 +204,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    final peers=<String,dynamic>{};
    for(final c in chats){
      final peer=c['peer_id'];
-     if(peer!=null&&c['secret']!=true&&matchesQuery(c))peers[peer.toString()]=c;
+     if(peer!=null&&c['secret']!=true&&c['saved_chat']!=true&&matchesQuery(c))peers[peer.toString()]=c;
    }
    final rows=peers.values.toList()..sort((a,b)=>a['title'].toString().toLowerCase().compareTo(b['title'].toString().toLowerCase()));
    return Column(children:[
@@ -273,7 +276,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  DateTime? lastTyping;
  bool peerTyping=false;
  void typingChanged(String text){
-   if(disposed||!foreground||verifiedRoster==null||!connected||secret)return;
+   if(disposed||!foreground||verifiedRoster==null||!connected||secret||savedChat)return;
    if(text.trim().isEmpty){stopTyping();return;}
    final now=DateTime.now();
    if(lastTyping==null||now.difference(lastTyping!)>=const Duration(seconds:4)){
@@ -287,7 +290,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    if(lastTyping!=null){subscription?.typing(false);lastTyping=null;}
  }
  void showPeerTyping(bool active){
-   if(!mounted||disposed||!foreground||verifiedRoster==null||secret)return;
+   if(!mounted||disposed||!foreground||verifiedRoster==null||secret||savedChat)return;
    peerTypingExpiry?.cancel();
    if(peerTyping!=active)setState(()=>peerTyping=active);
    if(active)peerTypingExpiry=Timer(const Duration(seconds:6),(){
@@ -304,6 +307,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  bool hasOlder=false,loadingOlder=false,hasSnapshot=false,persisting=false;
  bool accessDenied=false,resolvedSecret=false;
  bool get secret=>resolvedSecret || widget.chat['secret']==true;
+ bool get savedChat=>widget.chat['saved_chat']==true;
  String? localPin;
  String? previewPin;
  Future<void> _frames=Future.value();
@@ -467,6 +471,11 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   widget.outbox.connections.warm();
   final roster=await widget.multi.roster(chatId);
   if(roster.any((d)=>d['chat_secret']==true))resolvedSecret=true;
+  if(savedChat){
+    if(!roster.every((d)=>d['chat_saved']==true&&d['user_id']==widget.uid))throw StateError('Неверные устройства Избранного');
+  }else if(roster.any((d)=>d['chat_saved']==true)){
+    throw StateError('Неверный тип чата');
+  }
   final expected=widget.chat['peer_id']?.toString();
   if(expected!=null&&roster.any((d)=>d['user_id']!=widget.uid&&d['user_id']!=expected))throw StateError('Участник изменился');
   final fingerprintFuture=widget.multi.fingerprint(chatId,roster);
@@ -495,7 +504,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
     accessDenied=e is DeviceAccessException && [401,403,404].contains(e.status);
     setState((){keyError=e.toString();if(accessDenied){localPin=null;messages=[];older.clear();decoded.clear();wire.clear();rowVersions.clear();resumeKeys=null;}});
     if(accessDenied){cache.clearWindow();previewPin=null;unawaited(cache.save('',[]).catchError((Object _){}));}
-    if(!accessDenied && !secret && widget.chat['peer_id']!=null && verifiedRoster==null && messages.isEmpty){
+    if(!accessDenied && !secret && !savedChat && widget.chat['peer_id']!=null && verifiedRoster==null && messages.isEmpty){
       unawaited(restoreLegacy(generation));
     }
     retry?.cancel();if(!accessDenied)retry=Timer(const Duration(seconds:6),prepare);
@@ -692,6 +701,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  return clear;
  }
  Future<void> openContact() async {
+   if(savedChat)return;
    await Navigator.push(context,MaterialPageRoute(builder:(_)=>ContactProfile(
      api:ProfileApi(base,widget.token),chat:chatId,download:download,
      verify:safetyCode==null?null:verify,
@@ -888,14 +898,14 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  final compactHeader=MediaQuery.sizeOf(context).width<(widget.embedded?1000:480);
  final bar=AppBar(
    automaticallyImplyLeading:!widget.embedded,
-   title:InkWell(onTap:openContact,child:Row(children:[
+   title:InkWell(onTap:savedChat?null:openContact,child:Row(children:[
      if(!compactHeader)...[
-       CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),
+       if(savedChat)CircleAvatar(backgroundColor:widget.prefs.accent,child:const Icon(Icons.bookmark,color:Colors.white))else CircleAvatar(backgroundImage:widget.chat['avatar']==null?null:MemoryImage(base64Decode(widget.chat['avatar'] as String)),child:widget.chat['avatar']==null?const Icon(Icons.person):null),
        const SizedBox(width:10),
      ],
      Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[
        Text(widget.chat['title'].toString(),maxLines:1,overflow:TextOverflow.ellipsis),
-       Text(peerTyping&&connected&&verifiedRoster!=null?'печатает…':verifiedRoster==null?'Подключение E2EE…':connected?(secret?'Секретный чат · ключи сверены':'E2EE'):'E2EE · подключение…',maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12)),
+       Text(peerTyping&&connected&&verifiedRoster!=null?'печатает…':verifiedRoster==null?'Подключение E2EE…':connected?(savedChat?'Личное зашифрованное хранилище':secret?'Секретный чат · ключи сверены':'E2EE'):'E2EE · подключение…',maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12)),
      ])),
    ])),
    actions:[
@@ -938,7 +948,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  final pending=<String,ChatRow>{...optimistic,for(final r in widget.outbox.items.where((i)=>i['chat']==chatId))r['id']:r,...accepted}.values;
  final received=messages.map((r)=>r['client_id']).toSet();
  final local=pending.where((r)=>!received.contains(r['id'])).map((r)=><String,dynamic>{...r,'local':true,'sender_id':widget.uid,
-   'status':r['error']??(r['server_id']==null?'В очереди':'Отправлено')}).toList();
+   'status':r['error']??(r['server_id']==null?'В очереди':savedChat?'Сохранено':'Отправлено')}).toList();
  final count=messages.length+local.length;
  body=Container(decoration:widget.prefs.background(chatId),child:Column(children:[
  if(verifiedRoster==null && (keyError!=null || blocked))Padding(padding:const EdgeInsets.all(8),child:Column(children:[
@@ -949,7 +959,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    final i=count-index-1;
    final m=i>=messages.length?local[i-messages.length]:messages[i];
    return KeyedSubtree(key:ValueKey(m['client_id']??m['id']),child:messageBubble({ ...m,
-     if(m['sender_id']==widget.uid && m['local']!=true && m['delivered'] is bool)'status':m['delivered']==true?'Доставлено':'Отправлено'},look));
+     if(m['sender_id']==widget.uid && m['local']!=true && m['delivered'] is bool)'status':savedChat?'Сохранено':m['delivered']==true?'Доставлено':'Отправлено'},look));
  })),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
  SafeArea(top:false,child:Material(child:Row(children:[PopupMenuButton<String>(enabled:!sending&&verifiedRoster!=null,onSelected:(v)=>attach(v!='file',camera:v=='camera',capture:v=='voice'||v=='video'?v:null),tooltip:'Прикрепить файл',icon:const Icon(Icons.attach_file),itemBuilder:(_)=>[

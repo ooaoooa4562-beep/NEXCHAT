@@ -68,7 +68,13 @@ class MultiE2ee {
  }
  Future<List<Map<String,dynamic>>> roster(String chat) async{
   final rows=(await api('/chats/$chat/devices') as List).map((v)=>Map<String,dynamic>.from(v as Map)).toList();
-  if(rows.length<2||rows.length>10||rows.map((d)=>d['user_id']).toSet().length!=2)throw StateError('Собеседник ещё не подключил устройство');
+  final owners=rows.map((d)=>d['user_id']).toSet();
+  final saved=rows.isNotEmpty&&rows.every((d)=>d['chat_saved']==true);
+  if(saved){
+    if(rows.length>5||owners.length!=1||!owners.contains(uid))throw StateError('Неверный состав устройств Избранного');
+  }else if(rows.length<2||rows.length>10||owners.length!=2){
+    throw StateError('Собеседник ещё не подключил устройство');
+  }
   if(rows.map((d)=>d['id']).toSet().length!=rows.length)throw StateError('Повтор устройства');
   final mine=rows.singleWhere((d)=>d['id']==device?['id']);
   if(mine['user_id']!=uid||mine['encryption_key']!=await core.publicKey(await core.identity())||mine['signing_key']!=base64Encode((await (await signing()).extractPublicKey()).bytes))throw StateError('Подмена собственного ключа');
