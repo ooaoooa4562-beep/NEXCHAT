@@ -46,11 +46,17 @@ void main(){
    await tap(find.text('Войти'));
    await waitFor(find.text('Все чаты'),seconds:60);
    await waitFor(find.text('Моя история'));
+   await tap(find.text('Контакты'));
+   await waitFor(find.text('Добавить контакт'));
+   await tap(find.text('Чаты'));
+   await waitFor(find.text('Все чаты'));
    // Let the real device-registration request finish before signing out.
    await tester.runAsync(()=>Future<void>.delayed(const Duration(seconds:3)));
    await tester.pump();
   }
   Future<void> logout()async{
+   await tap(find.byIcon(Icons.settings));
+   await waitFor(find.text('Настройки NEXCHAT'));
    await tap(find.byIcon(Icons.logout));
    await waitFor(find.text('Войти'));
   }

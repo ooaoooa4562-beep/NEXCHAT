@@ -107,20 +107,30 @@ class StoryStrip extends StatefulWidget {
  final StoriesApi api;
  final String? owner;
  final bool composer;
+ final bool saver;
  final String mode;
  final Future<void> Function(Map<String,dynamic>)? reply;
- const StoryStrip({super.key,required this.api,this.owner,this.composer=true,this.mode='active',this.reply});
+ const StoryStrip({super.key,required this.api,this.owner,this.composer=true,this.mode='active',this.reply,this.saver=false});
  @override State<StoryStrip> createState()=>_StoryStripState();
 }
-class _StoryStripState extends State<StoryStrip>{
+class _StoryStripState extends State<StoryStrip> with WidgetsBindingObserver{
  List<Map<String,dynamic>> stories=[];
  Timer? timer;
  bool loading=false;
  String? error;
- @override void initState(){super.initState();load();timer=Timer.periodic(const Duration(seconds:30),(_)=>load());}
- @override void dispose(){timer?.cancel();super.dispose();}
+ bool active=true;
+ void schedule(){
+   timer?.cancel();timer=null;
+   if(active&&widget.mode=='active')timer=Timer.periodic(Duration(seconds:widget.saver?90:45),(_){
+     if(mounted&&(ModalRoute.of(context)?.isCurrent??true))unawaited(load());
+   });
+ }
+ @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);active=WidgetsBinding.instance.lifecycleState==null||WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed;if(active)unawaited(load());schedule();}
+ @override void didUpdateWidget(covariant StoryStrip oldWidget){super.didUpdateWidget(oldWidget);if(oldWidget.saver!=widget.saver||oldWidget.mode!=widget.mode)schedule();}
+ @override void didChangeAppLifecycleState(AppLifecycleState state){if(state==AppLifecycleState.inactive)return;final next=state==AppLifecycleState.resumed;if(next==active)return;active=next;schedule();if(active&&(ModalRoute.of(context)?.isCurrent??true))unawaited(load());}
+ @override void dispose(){WidgetsBinding.instance.removeObserver(this);timer?.cancel();super.dispose();}
  Future<void> load()async{
-  if(loading)return;loading=true;
+  if(loading||!active)return;loading=true;
   try{final rows=await widget.api.feed(owner:widget.owner,mode:widget.mode);if(mounted)setState((){stories=rows;error=null;});}
   catch(_){if(mounted)setState(()=>error='Истории недоступны');}
   finally{loading=false;}

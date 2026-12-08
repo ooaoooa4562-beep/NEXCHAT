@@ -27,8 +27,10 @@ class AccountSettings extends StatefulWidget {
   final PlayBilling billing;
   final List<dynamic> chats;
   final VoidCallback toggleTheme;
+  final Future<void> Function()? openDevices;
+  final bool allowLogout;
   final Future<void> Function() reloadChats,clearChats,addContact;
-  const AccountSettings({super.key,required this.monitor,required this.billing,required this.profile,required this.token,required this.base,required this.prefs,required this.chats,required this.toggleTheme,required this.reloadChats,required this.clearChats,required this.addContact});
+  const AccountSettings({super.key,required this.monitor,required this.billing,required this.profile,required this.token,required this.base,required this.prefs,required this.chats,required this.toggleTheme,required this.reloadChats,required this.clearChats,required this.addContact,this.openDevices,this.allowLogout=false});
   @override State<AccountSettings> createState()=>_AccountSettingsState();
 }
 class _AccountSettingsState extends State<AccountSettings> {
@@ -101,13 +103,26 @@ class _AccountSettingsState extends State<AccountSettings> {
   Future<void> openDebug() async {if(busy)return;await Navigator.push(context,MaterialPageRoute(builder:(_)=>DebugMenu(prefs:widget.prefs,base:widget.base,reloadChats:widget.reloadChats,clearChats:widget.clearChats,addContact:widget.addContact)));if(mounted)setState((){});}
   @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Настройки NEXCHAT'),actions:[DoneAction(blue:!widget.prefs.experimental||widget.prefs.doneBlue,circle:!widget.prefs.experimental||widget.prefs.doneCircle,dirty:dirty,onPressed:busy?null:save)]),body:ListView(padding:const EdgeInsets.all(20),children:[
     Center(child:CircleAvatar(radius:48,backgroundImage:avatar==null?null:MemoryImage(base64Decode(avatar!)),child:avatar==null?const Icon(Icons.person,size:48):null)),
+    Center(child:Padding(padding:const EdgeInsets.symmetric(vertical:8),child:Text('@${profile['username']??''}',style:Theme.of(context).textTheme.titleLarge))),
+    ExpansionTile(leading:const Icon(Icons.edit_outlined),title:const Text('Редактировать профиль'),children:[
     Center(child:TextButton(onPressed:busy?null:pick,child:const Text('Выбрать фотографию'))),
     if(avatar!=null)TextButton(onPressed:busy?null:()=>setState(()=>avatar=null),child:const Text('Удалить фотографию')),
     TextField(controller:first,maxLength:64,decoration:const InputDecoration(labelText:'Имя')),
     TextField(controller:last,maxLength:64,decoration:const InputDecoration(labelText:'Фамилия')),
     TextField(controller:username,maxLength:32,decoration:const InputDecoration(labelText:'Username',prefixText:'@')),
     TextField(controller:bio,maxLength:250,maxLines:3,decoration:const InputDecoration(labelText:'О себе')),
-    const Divider(height:40),
+    Padding(padding:const EdgeInsets.all(12),child:FilledButton(onPressed:busy||!dirty?null:save,child:const Text('Сохранить профиль'))),
+    ]),
+    const Divider(height:24),
+    ListTile(leading:const Icon(Icons.brightness_6),title:const Text('Переключить тему'),onTap:widget.toggleTheme),
+    SwitchListTile(secondary:const Icon(Icons.battery_saver),title:const Text('Энергосбережение'),value:widget.prefs.saver,onChanged:(value){setState(()=>widget.prefs.saver=value);widget.prefs.save();}),
+    if(widget.openDevices!=null)ListTile(leading:const Icon(Icons.devices),title:const Text('Доверенные устройства'),onTap:widget.openDevices),
+    if(widget.allowLogout)ListTile(leading:const Icon(Icons.logout),title:const Text('Выйти из аккаунта'),onTap:busy?null:()=>Navigator.pop(context,{'logout':true})),
+    const Divider(height:24),
+    ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),
+    ListTile(leading:const Icon(Icons.folder_outlined),title:const Text('Папки с чатами'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>FolderSettings(prefs:widget.prefs,chats:widget.chats)))),
+    ListTile(leading:const Icon(Icons.shield_outlined),title:const Text('Приватность, чёрный список и устройства'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PrivacySettings(base:widget.base,token:widget.token,prefs:widget.prefs)))),
+    ListTile(leading:const Icon(Icons.network_check),title:const Text('Network Monitor'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>NetworkPanel(widget.monitor)))),
     ListTile(leading:const Icon(Icons.badge_outlined),title:const Text('NEX ID и эмодзи-статус'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ProfileExtras(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.people_outline),title:const Text('Близкие друзья'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>CloseFriendsScreen(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('NEX Studio'),subtitle:const Text('Темы, отдельное оформление чатов и интерфейса'),onTap:()=>widget.prefs.openAppearance(context)),
@@ -123,9 +138,6 @@ class _AccountSettingsState extends State<AccountSettings> {
     StoryStrip(api:StoriesApi(ProfileApi(widget.base,widget.token)),owner:profile['id'].toString()),
     ListTile(leading:const Icon(Icons.workspace_premium,color:Color(0xff9673ee)),title:const Text('NEXUS Premium'),subtitle:Text(widget.prefs.premium?'Активна':r'$0.99 / месяц'),onTap:()async{await Navigator.push(context,MaterialPageRoute(builder:(_)=>PremiumScreen(billing:widget.billing,prefs:widget.prefs,base:widget.base,token:widget.token)));if(mounted)setState((){});}),
     ListTile(leading:const Icon(Icons.library_music),title:const Text('Музыка в профиле'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>OwnMusic(api:ProfileApi(widget.base,widget.token))))),
-    ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),
-    ListTile(leading:const Icon(Icons.folder_outlined),title:const Text('Папки с чатами'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>FolderSettings(prefs:widget.prefs,chats:widget.chats)))),
-    ListTile(leading:const Icon(Icons.shield_outlined),title:const Text('Приватность, чёрный список и устройства'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PrivacySettings(base:widget.base,token:widget.token,prefs:widget.prefs)))),
     Text('Конфиденциальность и безопасность',style:Theme.of(context).textTheme.titleLarge),
     ListTile(leading:const Icon(Icons.cloud_outlined),title:const Text('Облачный пароль'),subtitle:Text(profile['cloud_password_enabled']==true?'Включён':'Выключен'),onTap:busy?null:cloud),
     ListTile(leading:const Icon(Icons.pin_outlined),title:const Text('Код-пароль приложения'),subtitle:const Text('Локальная блокировка'),onTap:busy?null:()=>configurePin(context,profile['id'].toString())),
@@ -142,7 +154,6 @@ class _AccountSettingsState extends State<AccountSettings> {
     if(error!=null)Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
     if(busy)const LinearProgressIndicator(),
     if(widget.prefs.experimental)Card(child:ListTile(leading:const Icon(Icons.science_outlined),title:const Text('Экспериментальные настройки'),subtitle:const Text('Меню отладки'),onTap:openDebug)),
-    ListTile(leading:const Icon(Icons.network_check),title:const Text('Network Monitor'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>NetworkPanel(widget.monitor)))),
     VersionFooter(onDebug:openDebug),
   ]));
 }

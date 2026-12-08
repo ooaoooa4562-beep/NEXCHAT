@@ -49,13 +49,37 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    networkHandle=event['generation'];m.route=route;systemSaver=event['saver']==true;metered=event['metered']==true;
    outbox.connections.configure(saving:saving,disconnected:route=='offline',routeChanged:changed);
    preferenceChanged();
-   if(changed && foreground && route!='offline'){outbox.wake();unawaited(refresh());}
+   if(changed && foreground && route!='offline'){outbox.wake();if(showingList)unawaited(refresh());}
  }
  bool foreground=true;
  Stopwatch? openedChat;
  String? chatListResponse; DateTime? premiumChecked;
  List<dynamic> chats=[]; Map<String,dynamic>? selected; String? error; Timer? timer;
- bool loading=false, telegram=false, aiTab=false, aiOpened=false;
+ bool loading=false, telegram=false, aiOpened=false;
+ int tab=0;
+ bool searching=false;
+ String query='';
+ final searchController=TextEditingController();
+ bool? _timerSaving,_timerActive;
+ bool get aiTab=>tab==2;
+ bool get showingList=>tab!=2&&!telegram&&(ModalRoute.of(context)?.isCurrent??true);
+ void switchTab(int value){
+   if(value==3){unawaited(settings());return;}
+   if(value==tab)return;
+   setState((){tab=value;selected=null;searching=false;query='';searchController.clear();if(value==2)aiOpened=true;});
+   if(value!=2&&!telegram)unawaited(refresh());
+ }
+ void switchAccount(bool value){
+   setState((){telegram=value;tab=0;selected=null;searching=false;query='';searchController.clear();});
+   if(!value)unawaited(refresh());
+ }
+ void toggleSearch(){
+   setState((){searching=!searching;if(!searching){query='';searchController.clear();}});
+ }
+ bool matchesQuery(dynamic chat){
+   final q=query.trim().toLowerCase().replaceFirst('@','');
+   return q.isEmpty||[chat['title'],chat['username'],chat['bio']].any((v)=>v?.toString().toLowerCase().contains(q)??false);
+ }
  late final ChatPrefs prefs;
  late final PlayBilling billing;
  late final NexE2ee e2ee;
@@ -65,7 +89,20 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  Future<void> registerDevice() async {final device=await multi.register('NEXCHAT / ${Platform.operatingSystem}');if(mounted&&foreground&&device['state']=='active')outbox.connections.warm();}
  Future<void> deviceSettings() async {await Navigator.push(context,MaterialPageRoute(builder:(_)=>DeviceSettings(multi:multi)));if(mounted)setState(()=>selected=null);}
  String folder='Все чаты';
- void preferenceChanged(){if(!mounted)return;final cm=outbox.connections;if(cm.saver!=saving)cm.configure(saving:saving,disconnected:cm.offline,routeChanged:false);outbox.pauseTransfers(!foreground||cm.offline);timer?.cancel();if(foreground&&!cm.offline)timer=Timer.periodic(Duration(seconds:saving?30:10),(_)=>refresh());setState((){});}
+ void preferenceChanged(){
+   if(!mounted)return;
+   final cm=outbox.connections;
+   if(cm.saver!=saving)cm.configure(saving:saving,disconnected:cm.offline,routeChanged:false);
+   outbox.pauseTransfers(!foreground||cm.offline);
+   final active=foreground&&!cm.offline;
+   if(_timerActive!=active||_timerSaving!=saving){
+     _timerActive=active;_timerSaving=saving;timer?.cancel();timer=null;
+     if(active)timer=Timer.periodic(Duration(seconds:saving?30:15),(_){
+       if(mounted&&showingList)unawaited(refresh());
+     });
+   }
+   setState((){});
+ }
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
  @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);e2ee=NexE2ee(widget.profile['id'].toString());multi=MultiE2ee(e2ee,base,widget.token);outbox=ChatOutbox(multi);unawaited(outbox.start().catchError((Object _){}));registerDevice().catchError((Object e){});prefs=ChatPrefs(widget.profile['id'].toString());billing=PlayBilling(prefs,base,widget.token);unawaited(billing.start());prefs.addListener(preferenceChanged);prefs.load().catchError((Object e){});if(Platform.isAndroid)networkEvents=const EventChannel('nexchat/network').receiveBroadcastStream().listen(routeEvent,onError:(Object _){});refresh();preferenceChanged();}
  @override void didChangeAppLifecycleState(AppLifecycleState state){
@@ -74,13 +111,13 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    if(foreground==active)return;
    foreground=active;preferenceChanged();
    if(!active)outbox.connections.suspend();
-   if(active){outbox.connections.resume();if(multi.device?['state']=='active')outbox.connections.warm();unawaited(refresh());outbox.wake();}
+   if(active){outbox.connections.resume();if(multi.device?['state']=='active')outbox.connections.warm();if(showingList)unawaited(refresh());outbox.wake();}
  }
- @override void dispose(){WidgetsBinding.instance.removeObserver(this);networkEvents?.cancel();timer?.cancel();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
+ @override void dispose(){WidgetsBinding.instance.removeObserver(this);networkEvents?.cancel();timer?.cancel();searchController.dispose();chatApiClient.close();outbox.dispose();billing.dispose();prefs.removeListener(preferenceChanged);prefs.dispose();super.dispose();}
  Future<void> refresh() async {
  if(loading||!foreground||outbox.connections.offline)return;loading=true;
  if(foreground&&multi.device?['state']=='active')outbox.connections.warm();
- try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');if(foreground&&!saving&&!metered)unawaited(outbox.warmHistory(chats));}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
+ try{final r=await chatApiClient.get(Uri.parse('$base/chats'),headers:headers).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();if(mounted&&(r.body!=chatListResponse||error!=null)){chatListResponse=r.body;setState((){chats=jsonDecode(r.body) as List;error=null;});prefs.recordDiagnostic('chats.ok');if(foreground&&!saving&&!metered&&showingList)unawaited(outbox.warmHistory(chats));}if(mounted&&(premiumChecked==null||DateTime.now().difference(premiumChecked!)>const Duration(minutes:2))){premiumChecked=DateTime.now();try{await refreshPremium(prefs,base,widget.token);}catch(_){if(mounted)prefs.updatePremium(null);}}}catch(_){if(mounted)setState((){error='Не удалось загрузить чаты';prefs.recordDiagnostic('chats.error');});}finally{loading=false;}
  }
  Future<void> add() async {
  String name='';bool secret=false;
@@ -95,23 +132,122 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
   final chat=Map<String,dynamic>.from(matches.first);
   await Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString(),storyReply:story['id'].toString())));
  }
- void open(Map<String,dynamic> chat){openedChat=ChatTiming.start();if(MediaQuery.sizeOf(context).width>=720){setState(()=>selected=chat);}else{Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString())));}}
+ void open(Map<String,dynamic> chat){
+   openedChat=ChatTiming.start();
+   if(MediaQuery.sizeOf(context).width>=720){
+     setState((){tab=0;telegram=false;selected=chat;});
+   }else{
+     Navigator.push(context,MaterialPageRoute(builder:(_)=>LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,chat:chat,token:widget.token,uid:widget.profile['id'].toString()))).then((_){if(mounted&&showingList)unawaited(refresh());});
+   }
+ }
  Future<void> debugReload() async {while(loading){await Future<void>.delayed(const Duration(milliseconds:100));if(!mounted)return;}await refresh();if(error!=null)throw StateError('Refresh failed');}
  Future<void> debugClear() async {if(!mounted)return;setState((){chats=[];chatListResponse=null;selected=null;});outbox.clearHistoryMemory();await ChatCache.clearAccount(widget.profile['id'].toString());await debugReload();}
- Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(monitor:outbox.connections.monitor,billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add)));if(updated!=null&&mounted){if(updated['account_removed']==true){await widget.logout();}else{setState(()=>widget.profile.addAll(updated));}}}
- Widget list(){
- final tabs=['Все чаты',...prefs.folders.keys,'Архив'];
- if(!tabs.contains(folder))folder='Все чаты';
- final shown=chats.where((c){final id=c['id'].toString();return folder=='Архив'?prefs.archived.contains(id):!prefs.archived.contains(id)&&(folder=='Все чаты'||(prefs.folders[folder]?.contains(id)??false));}).toList();
- shown.sort((a,b)=>(prefs.pinned.contains(b['id'].toString())?1:0).compareTo(prefs.pinned.contains(a['id'].toString())?1:0));
- return Column(children:[
- StoryStrip(api:StoriesApi(ProfileApi(base,widget.token)),reply:replyToStory),
- SingleChildScrollView(scrollDirection:Axis.horizontal,child:Row(children:[for(final t in tabs)Padding(padding:const EdgeInsets.all(4),child:ChoiceChip(label:Text(t),selected:folder==t,onSelected:(_)=>setState(()=>folder=t)))])),
- if(error!=null)TextButton(onPressed:refresh,child:Text(error!)),
- Expanded(child:RefreshIndicator(onRefresh:refresh,child:ListView(physics:const AlwaysScrollableScrollPhysics(),children:[for(final c in shown)Dismissible(key:ValueKey(c['id']),direction:DismissDirection.endToStart,confirmDismiss:(_)async{prefs.applySwipe(c['id'].toString());return false;},background:Container(color:prefs.accent,alignment:Alignment.centerRight,padding:const EdgeInsets.all(16),child:Icon(prefs.swipe=='archive'?Icons.archive:Icons.push_pin,color:Colors.white)),child:ListTile(dense:prefs.compact,visualDensity:prefs.compact?VisualDensity.compact:VisualDensity.standard,leading:CircleAvatar(backgroundImage:c['avatar']==null?null:MemoryImage(base64Decode(c['avatar'] as String)),child:c['avatar']==null?const Icon(Icons.person):null),title:Text("${c['secret']==true?'🔒 ':''}${c['title']}",style:prefs.bold?const TextStyle(fontWeight:FontWeight.bold):null),subtitle:Text('@${c['username']??''}${prefs.three?"\n${c['bio']??'Личный чат'}":''}',maxLines:prefs.three?2:1,overflow:TextOverflow.ellipsis),isThreeLine:prefs.three,trailing:prefs.pinned.contains(c['id'].toString())?const Icon(Icons.push_pin,size:16):null,onTap:()=>open(Map<String,dynamic>.from(c))))])))
- ]);
+ Future<void> settings() async {final updated=await Navigator.push<Map<String,dynamic>>(context,MaterialPageRoute(builder:(_)=>AccountSettings(monitor:outbox.connections.monitor,billing:billing,profile:widget.profile,token:widget.token,base:base,prefs:prefs,chats:chats,toggleTheme:widget.toggle,reloadChats:debugReload,clearChats:debugClear,addContact:add,openDevices:deviceSettings,allowLogout:true)));if(updated!=null&&mounted){if(updated['account_removed']==true||updated['logout']==true){await widget.logout();}else{setState(()=>widget.profile.addAll(updated));}}}
+ Widget avatar(dynamic c){
+   final raw=c['avatar'];
+   ImageProvider? image;
+   if(raw is String&&raw.isNotEmpty){
+     try{image=ResizeImage(MemoryImage(base64Decode(raw)),width:96,height:96);}catch(_){}
+   }
+   return CircleAvatar(radius:24,backgroundImage:image,child:image==null?const Icon(Icons.person_outline):null);
  }
- @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:PopupMenuButton<bool>(onSelected:(v)=>setState((){telegram=v;aiTab=false;}),itemBuilder:(_)=>const [PopupMenuItem(value:false,child:Text('NEX аккаунт')),PopupMenuItem(value:true,child:Text('Telegram аккаунт'))],child:Row(mainAxisSize:MainAxisSize.min,children:[Flexible(child:Text(aiTab?'NEX AI':telegram?'Telegram':'NEXCHAT',overflow:TextOverflow.ellipsis)),const Icon(Icons.arrow_drop_down)])),actions:[if(!telegram)IconButton(onPressed:deviceSettings,tooltip:'Доверенные устройства',icon:const Icon(Icons.devices)),if(!telegram)IconButton(onPressed:settings,icon:const Icon(Icons.settings)),IconButton(onPressed:widget.toggle,icon:const Icon(Icons.brightness_6)),IconButton(onPressed:widget.logout,icon:const Icon(Icons.logout))]),body:Stack(children:[Positioned.fill(child:IndexedStack(index:aiTab?1:0,children:[telegram?TelegramAccount(key:ValueKey(widget.profile['id']),uid:widget.profile['id'].toString(),ai:ProfileApi(base,widget.token)):MediaQuery.sizeOf(context).width>=720?Row(children:[SizedBox(width:320,child:list()),const VerticalDivider(width:1),Expanded(child:selected==null?const Center(child:Text('Выберите чат')):LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,key:ValueKey(selected!['id']),chat:selected!,token:widget.token,uid:widget.profile['id'].toString(),embedded:true))]):list(),if(aiOpened)NexAiChat(api:ProfileApi(base,widget.token))else const SizedBox.shrink()])),if(prefs.frameMetrics)Positioned(left:0,right:0,top:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))]),bottomNavigationBar:SafeArea(top:false,child:Material(child:Row(children:[Expanded(child:TextButton.icon(onPressed:()=>setState(()=>aiTab=false),icon:Icon(aiTab?Icons.chat_bubble_outline:Icons.chat_bubble),label:const Text('Чаты'))),Expanded(child:TextButton.icon(onPressed:()=>setState((){aiTab=true;aiOpened=true;}),icon:Icon(aiTab?Icons.auto_awesome:Icons.auto_awesome_outlined),label:const Text('NEX AI')))]))),floatingActionButton:telegram||aiTab?null:FloatingActionButton(onPressed:add,child:const Icon(Icons.edit)));
+ Widget searchField()=>Padding(
+   padding:const EdgeInsets.fromLTRB(16,4,16,8),
+   child:TextField(controller:searchController,autofocus:true,onChanged:(v)=>setState(()=>query=v),
+     decoration:InputDecoration(prefixIcon:const Icon(Icons.search),hintText:'Поиск по имени или @username',
+       suffixIcon:IconButton(tooltip:'Закрыть поиск',onPressed:toggleSearch,icon:const Icon(Icons.close)),
+       border:OutlineInputBorder(borderRadius:BorderRadius.circular(22)),isDense:true)));
+ Widget list(){
+   final tabs=['Все чаты',...prefs.folders.keys,'Архив'];
+   if(!tabs.contains(folder))folder='Все чаты';
+   final shown=chats.where((c){
+     final id=c['id'].toString();
+     return matchesQuery(c)&&(folder=='Архив'?prefs.archived.contains(id):!prefs.archived.contains(id)&&(folder=='Все чаты'||(prefs.folders[folder]?.contains(id)??false)));
+   }).toList();
+   shown.sort((a,b)=>(prefs.pinned.contains(b['id'].toString())?1:0).compareTo(prefs.pinned.contains(a['id'].toString())?1:0));
+   return Column(children:[
+     if(searching)searchField(),
+     if(!searching)StoryStrip(api:StoriesApi(ProfileApi(base,widget.token)),reply:replyToStory,saver:saving),
+     SingleChildScrollView(scrollDirection:Axis.horizontal,padding:const EdgeInsets.symmetric(horizontal:12),child:Row(children:[
+       for(final t in tabs)Padding(padding:const EdgeInsets.only(right:6),child:ChoiceChip(label:Text(t),selected:folder==t,onSelected:(_)=>setState(()=>folder=t)))
+     ])),
+     if(error!=null)TextButton.icon(onPressed:refresh,icon:const Icon(Icons.refresh),label:Text(error!)),
+     Expanded(child:RefreshIndicator(onRefresh:refresh,child:ListView.builder(
+       physics:const AlwaysScrollableScrollPhysics(),
+       padding:const EdgeInsets.only(bottom:80),
+       itemCount:shown.isEmpty?1:shown.length,
+       itemBuilder:(context,index){
+         if(shown.isEmpty)return Padding(padding:const EdgeInsets.all(28),child:Column(children:[
+           const Icon(Icons.chat_bubble_outline,size:40),const SizedBox(height:12),
+           Text(searching?'Ничего не найдено':'Пока нет чатов'),
+           if(!searching)TextButton(onPressed:add,child:const Text('Начать переписку'))
+         ]));
+         final c=shown[index];
+         return Dismissible(key:ValueKey(c['id']),direction:DismissDirection.endToStart,
+           confirmDismiss:(_)async{prefs.applySwipe(c['id'].toString());return false;},
+           background:Container(color:prefs.accent,alignment:Alignment.centerRight,padding:const EdgeInsets.all(16),child:Icon(prefs.swipe=='archive'?Icons.archive:Icons.push_pin,color:Colors.white)),
+           child:ListTile(contentPadding:const EdgeInsets.symmetric(horizontal:16,vertical:3),
+             dense:prefs.compact,leading:avatar(c),
+             title:Text("${c['secret']==true?'🔒 ':''}${c['title']}",maxLines:1,overflow:TextOverflow.ellipsis,style:prefs.bold?const TextStyle(fontWeight:FontWeight.bold):null),
+             subtitle:Text('@${c['username']??''}',maxLines:1,overflow:TextOverflow.ellipsis),
+             trailing:prefs.pinned.contains(c['id'].toString())?const Icon(Icons.push_pin,size:16):null,
+             onTap:()=>open(Map<String,dynamic>.from(c))));
+       })))
+   ]);
+ }
+ Widget contacts(){
+   final peers=<String,dynamic>{};
+   for(final c in chats){
+     final peer=c['peer_id'];
+     if(peer!=null&&c['secret']!=true&&matchesQuery(c))peers[peer.toString()]=c;
+   }
+   final rows=peers.values.toList()..sort((a,b)=>a['title'].toString().toLowerCase().compareTo(b['title'].toString().toLowerCase()));
+   return Column(children:[
+     if(searching)searchField(),
+     ListTile(leading:const Icon(Icons.person_add_alt_1),title:const Text('Добавить контакт'),subtitle:const Text('Найти по @username'),onTap:add),
+     const Divider(height:1),
+     Expanded(child:RefreshIndicator(onRefresh:refresh,child:ListView.builder(physics:const AlwaysScrollableScrollPhysics(),itemCount:rows.isEmpty?1:rows.length,itemBuilder:(context,i){
+       if(rows.isEmpty)return const Padding(padding:EdgeInsets.all(24),child:Center(child:Text('Нет собеседников')));
+       final c=rows[i];
+       return ListTile(leading:avatar(c),title:Text(c['title'].toString()),subtitle:Text('@${c['username']??''}'),trailing:const Icon(Icons.chevron_right),onTap:()=>open(Map<String,dynamic>.from(c)));
+     })))
+   ]);
+ }
+ Widget chatPage(){
+   if(telegram)return TelegramAccount(key:ValueKey(widget.profile['id']),uid:widget.profile['id'].toString(),ai:ProfileApi(base,widget.token));
+   if(MediaQuery.sizeOf(context).width<720)return list();
+   return Row(children:[SizedBox(width:320,child:list()),const VerticalDivider(width:1),Expanded(child:selected==null?const Center(child:Text('Выберите чат')):LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,key:ValueKey(selected!['id']),chat:selected!,token:widget.token,uid:widget.profile['id'].toString(),embedded:true))]);
+ }
+ Widget navButton(int index,IconData icon,String text){
+   final active=tab==index;
+   final color=active?Theme.of(context).colorScheme.primary:Theme.of(context).colorScheme.onSurfaceVariant;
+   return Expanded(child:TextButton(onPressed:()=>switchTab(index),style:TextButton.styleFrom(padding:const EdgeInsets.symmetric(vertical:9,horizontal:2)),child:Column(mainAxisSize:MainAxisSize.min,children:[
+     Icon(icon,color:color,size:23),const SizedBox(height:3),
+     Text(text,maxLines:1,overflow:TextOverflow.ellipsis,style:TextStyle(fontSize:11,color:color,fontWeight:active?FontWeight.w600:FontWeight.normal))
+   ])));
+ }
+ @override Widget build(BuildContext context){
+   final title=aiTab?'NEX AI':tab==1?'Контакты':telegram?'Telegram':'NEXCHAT';
+   return Scaffold(
+     appBar:AppBar(title:tab==0?PopupMenuButton<bool>(
+       onSelected:switchAccount,itemBuilder:(_)=>const [PopupMenuItem(value:false,child:Text('NEX аккаунт')),PopupMenuItem(value:true,child:Text('Telegram аккаунт'))],
+       child:Row(mainAxisSize:MainAxisSize.min,children:[Text(title),const Icon(Icons.arrow_drop_down)])):Text(title),
+       actions:[if(!aiTab&&!telegram)IconButton(onPressed:toggleSearch,tooltip:'Поиск',icon:Icon(searching?Icons.close:Icons.search))]),
+     body:Stack(children:[
+       Positioned.fill(child:IndexedStack(index:aiTab?1:0,children:[
+         aiTab?const SizedBox.shrink():tab==1?contacts():chatPage(),
+         if(aiOpened)NexAiChat(api:ProfileApi(base,widget.token))else const SizedBox.shrink()
+       ])),
+       if(prefs.frameMetrics)Positioned(left:0,right:0,top:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))
+     ]),
+     bottomNavigationBar:SafeArea(top:false,child:Material(child:Column(mainAxisSize:MainAxisSize.min,children:[
+       const Divider(height:1),
+       Row(children:[navButton(0,Icons.chat_bubble_outline,'Чаты'),navButton(1,Icons.people_outline,'Контакты'),navButton(2,Icons.auto_awesome,'NEX AI'),navButton(3,Icons.settings,'Настройки')])
+     ]))),
+     floatingActionButton:tab==0&&!telegram?FloatingActionButton(onPressed:add,tooltip:'Новый чат',child:const Icon(Icons.edit)):null
+   );
+ }
+
 }
 class LiveChat extends StatefulWidget{
  final ChatOutbox outbox;
