@@ -32,21 +32,25 @@ class TelegramNative {
     final id=create();
     final client=TelegramClient._(this,id);
     clients[id]=client;
-    _timer??=Timer.periodic(const Duration(milliseconds:40),(_)=>_poll());
+    _schedule(const Duration(milliseconds:8));
     return client;
   }
+  void _schedule(Duration delay){_timer?.cancel();_timer=Timer(delay,_poll);}
   void _poll(){
-    for(var i=0;i<100;i++){
+    var count=0;
+    for(;count<64;count++){
       final p=receive(0);
       if(p==nullptr)break;
       final data=jsonDecode(p.toDartString()) as Map<String,dynamic>;
       clients[data['@client_id']]?._receive(data);
     }
-    if(clients.isEmpty){_timer?.cancel();_timer=null;}
+    if(clients.isEmpty){_timer=null;return;}
+    final waiting=clients.values.any((c)=>c._pending.isNotEmpty);
+    _schedule(Duration(milliseconds:count==64?1:waiting||count>0?25:450));
   }
   void write(int id,Map<String,dynamic> json){
     final p=jsonEncode(json).toNativeUtf8();
-    try{send(id,p);}finally{calloc.free(p);}
+    try{send(id,p);_schedule(const Duration(milliseconds:2));}finally{calloc.free(p);}
   }
 }
 

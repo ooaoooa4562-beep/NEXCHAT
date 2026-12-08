@@ -1,6 +1,9 @@
 name: NEXCHAT Telegram native builds
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['v2/lib/telegram_*.dart', 'v2/integration_test/tdlib_test.dart', '.github/workflows/telegram-experimental.yml']
 permissions:
   contents: read
 env:
@@ -83,9 +86,9 @@ jobs:
           [[ "$TG_API_ID" =~ ^[1-9][0-9]*$ && "$TG_API_HASH" =~ ^[a-fA-F0-9]{32}$ ]]
           flutter pub get
           python3 tool/fix_android_webview.py
-          flutter analyze
-          flutter test test
-          flutter build apk --debug --dart-define=TELEGRAM_API_ID="$TG_API_ID" --dart-define=TELEGRAM_API_HASH="$TG_API_HASH"
+          flutter analyze --no-pub
+          flutter test --no-pub test
+          flutter build apk --no-pub --debug --dart-define=TELEGRAM_API_ID="$TG_API_ID" --dart-define=TELEGRAM_API_HASH="$TG_API_HASH"
           python - <<'PY'
           from zipfile import ZipFile
           with ZipFile('build/app/outputs/flutter-apk/app-debug.apk') as apk:
@@ -103,8 +106,11 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@v2
+        env:
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         with:
           api-level: 35
           arch: x86_64
           working-directory: v2
-          script: flutter test integration_test/tdlib_test.dart -d emulator-5554
+          script: bash tool/test_tdlib_android.sh

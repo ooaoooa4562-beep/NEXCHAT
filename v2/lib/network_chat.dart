@@ -219,7 +219,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    ]);
  }
  Widget chatPage(){
-   if(telegram)return TelegramAccount(key:ValueKey(widget.profile['id']),uid:widget.profile['id'].toString(),ai:ProfileApi(base,widget.token));
+   if(telegram)return TelegramAccount(key:ValueKey(widget.profile['id']),uid:widget.profile['id'].toString(),contactsOnly:tab==1,route:outbox.connections.monitor.route);
    if(MediaQuery.sizeOf(context).width<720)return list();
    return Row(children:[SizedBox(width:320,child:list()),const VerticalDivider(width:1),Expanded(child:selected==null?const Center(child:Text('Выберите чат')):LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,key:ValueKey(selected!['id']),chat:selected!,token:widget.token,uid:widget.profile['id'].toString(),embedded:true))]);
  }
@@ -240,7 +240,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
        actions:[if(!aiTab&&!telegram)IconButton(onPressed:toggleSearch,tooltip:'Поиск',icon:Icon(searching?Icons.close:Icons.search))]),
      body:Stack(children:[
        Positioned.fill(child:IndexedStack(index:aiTab?1:0,children:[
-         aiTab?const SizedBox.shrink():tab==1?contacts():chatPage(),
+         aiTab?const SizedBox.shrink():tab==1&&!telegram?contacts():chatPage(),
          if(aiOpened)NexAiChat(api:ProfileApi(base,widget.token))else const SizedBox.shrink()
        ])),
        if(prefs.frameMetrics)Positioned(left:0,right:0,top:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))

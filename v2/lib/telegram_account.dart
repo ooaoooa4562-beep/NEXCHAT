@@ -11,7 +11,7 @@ import 'telegram_native.dart';
 import 'nex_browser.dart';
 import 'nex_ai.dart';
 import 'nex_dictation.dart';
-import 'profile_music.dart';
+import 'package:audioplayers/audioplayers.dart';
 import 'package:video_player/video_player.dart';
 
 typedef J = Map<String,dynamic>;
@@ -23,13 +23,14 @@ J textContent(String text)=>{'@type':'formattedText','text':text,'entities':[]};
 /// Experimental, direct Telegram connection, completely separate from NEXCHAT.
 class TelegramAccount extends StatefulWidget {
   final String uid;
-  final ProfileApi? ai;
-  const TelegramAccount({super.key,required this.uid,this.ai});
+  final bool contactsOnly;
+  final String? route;
+  const TelegramAccount({super.key,required this.uid,this.contactsOnly=false,this.route});
   static const apiId=int.fromEnvironment('TELEGRAM_API_ID');
   static const apiHash=String.fromEnvironment('TELEGRAM_API_HASH');
   @override State<TelegramAccount> createState()=>_TelegramAccountState();
 }
-class _TelegramAccountState extends State<TelegramAccount> {
+class _TelegramAccountState extends State<TelegramAccount> with WidgetsBindingObserver {
   static final Map<String,Future<void>> _closing={};
   static const store=SecureStore();
   final input=TextEditingController(),composer=TextEditingController(),search=TextEditingController();
@@ -44,9 +45,67 @@ class _TelegramAccountState extends State<TelegramAccount> {
   final messages=<int,J>{};
   final List<int> order=[];
   int historyVersion=0;
+  int? selfId;
+  final users=<int,J>{}, groups=<int,J>{};
+  final contactIds=<int>{};
+  List<int>? found;
+  bool archive=false,foreground=true;
+  String? typing;
+  Timer? searchDelay,typingExpiry;
+  int searchVersion=0;
+  DateTime? lastTyping;
+  String get listType=>archive?'chatListArchive':'chatListMain';
+  @override void didUpdateWidget(TelegramAccount old){
+    super.didUpdateWidget(old);
+    if(old.route!=widget.route&&ready)unawaited(networkPolicy());
+    if(old.contactsOnly!=widget.contactsOnly){searchVersion++;searchDelay?.cancel();search.clear();found=null;if(selected!=null)unawaited(closeChat());}
+  }
+  Future<void> networkPolicy()async{
+    try{
+      final type=switch(widget.route){'offline'=>'networkTypeNone','Wi-Fi'=>'networkTypeWiFi','Мобильная сеть'=>'networkTypeMobile',_=>'networkTypeOther'};
+      if(widget.route!=null)await call('setNetworkType',{'type':{'@type':type}});
+      await call('setOption',{'name':'online','value':{'@type':'optionValueBoolean','value':foreground}});
+    }catch(e){if(mounted&&ready)report(e);}
+  }
+  @override void didChangeAppLifecycleState(AppLifecycleState s){
+    if(s==AppLifecycleState.inactive)return;
+    foreground=s==AppLifecycleState.resumed;
+    if(ready)unawaited(networkPolicy());
+  }
+  Future<void> directorySync()async{
+    try{
+      final me=await call('getMe');
+      final saved=await call('createPrivateChat',{'user_id':me['id'],'force':false});
+      final contacts=await call('getContacts');
+      if(mounted)setState((){selfId=me['id'];chats[saved['id']]=saved;contactIds..clear()..addAll((contacts['user_ids'] as List).cast<int>());});
+    }catch(e){report(e);}
+  }
+  void queryChanged(String value){
+    final seq=++searchVersion;
+    searchDelay?.cancel();setState(()=>found=null);
+    final q=value.trim().replaceFirst(RegExp(r'^@'),'');
+    if(q.length<2 || widget.contactsOnly)return;
+    searchDelay=Timer(const Duration(milliseconds:500),()async{
+      try{
+        final local=await call('searchChats',{'query':q,'limit':50});
+        if(!mounted||seq!=searchVersion)return;
+        final remote=await call('searchPublicChats',{'query':q});
+        final ids=<int>{...(local['chat_ids'] as List).cast<int>(),...(remote['chat_ids'] as List).cast<int>()};
+        for(final id in ids){if(!mounted||seq!=searchVersion)return;if(!chats.containsKey(id))chats[id]=await call('getChat',{'chat_id':id});}
+        if(mounted&&seq==searchVersion)setState(()=>found=ids.toList());
+      }catch(e){if(seq==searchVersion)report(e);}
+    });
+  }
+  void composing(String value){
+    if(selected==null||value.isEmpty)return;
+    final now=DateTime.now();
+    if(lastTyping!=null&&now.difference(lastTyping!).inSeconds<5)return;
+    lastTyping=now;
+    unawaited(call('sendChatAction',{'chat_id':selected,'action':{'@type':'chatActionTyping'}}).then<void>((_){},onError:(Object _){}));
+  }
   bool get configured=>TelegramAccount.apiId>0&&RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(TelegramAccount.apiHash);
   bool get ready=>stage=='authorizationStateReady';
-  @override void initState(){super.initState();if(Platform.isAndroid&&configured)WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted)unawaited(start());});}
+  @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);if(Platform.isAndroid&&configured)WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted)unawaited(start());});}
   Future<J> call(String t,[J args=const {}]) async {
     final c=client;
     if(c==null)throw StateError('Telegram не подключён');
@@ -95,7 +154,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
         if(next==stage&&next!='authorizationStateWaitOtherDeviceConfirmation')return;
         setState((){stage=next;input.clear();error='';qr=state['link']?.toString();});
         if(next=='authorizationStateWaitTdlibParameters')unawaited(parameters());
-        if(next=='authorizationStateReady')unawaited(loadChats());
+        if(next=='authorizationStateReady'){unawaited(loadChats());unawaited(directorySync());unawaited(networkPolicy());}
         if(next=='authorizationStateLoggingOut'||next=='authorizationStateClosing'){
           setState((){selected=null;chats.clear();order.clear();messages.clear();});
         }
@@ -121,11 +180,26 @@ class _TelegramAccountState extends State<TelegramAccount> {
         final chat=obj(data['chat']);
         if(chat!=null&&chat['id'] is int)setState((){chats[chat['id'] as int]=chat;sortChats();});
         break;
+      case 'updateUser':
+        final user=obj(data['user']);if(user!=null){users[user['id']]=user;
+          if(user['is_contact']==true){contactIds.add(user['id']);}else{contactIds.remove(user['id']);}
+          if(widget.contactsOnly)setState((){});}
+        break;
+      case 'updateSupergroup':
+        final g=obj(data['supergroup']);if(g!=null){groups[g['id']]=g;if(selected!=null)setState((){});}break;
+      case 'updateChatAction':
+        if(data['chat_id']==selected && data['topic_id']==null){
+          typingExpiry?.cancel();setState(()=>typing=kind(data['action'])=='chatActionTyping'?'печатает…':null);
+          typingExpiry=Timer(const Duration(seconds:6),(){if(mounted)setState(()=>typing=null);});
+        }break;
+      case 'updateChatReadOutbox':
+      case 'updateChatHasProtectedContent':
       case 'updateChatTitle':
       case 'updateChatLastMessage':
       case 'updateChatReadInbox':
         final chat=chats[data['chat_id']];
         if(chat!=null)setState((){
+          for(final k in ['last_read_outbox_message_id','has_protected_content']){if(data.containsKey(k))chat[k]=data[k];}
           if(data.containsKey('title'))chat['title']=data['title'];
           if(data.containsKey('last_message'))chat['last_message']=data['last_message'];
           if(data.containsKey('unread_count'))chat['unread_count']=data['unread_count'];
@@ -133,11 +207,12 @@ class _TelegramAccountState extends State<TelegramAccount> {
         });
         break;
       case 'updateNewMessage':
+      case 'updateMessageSendFailed':
       case 'updateMessageSendSucceeded':
         final m=obj(data['message']);
         if(m!=null&&m['chat_id']==selected&&m['id'] is int){
           setState((){messages.remove(data['old_message_id']);messages[m['id'] as int]=m;});
-          if(m['is_outgoing']!=true)unawaited(markRead([m['id'] as int]));
+          if(foreground&&m['is_outgoing']!=true)unawaited(markRead([m['id'] as int]));
         }
         break;
       case 'updateMessageContent':
@@ -180,7 +255,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
     finally{if(mounted)setState(()=>busy=false);}
   }
   BigInt chatOrder(int id){
-    final p=(chats[id]?['positions'] as List? ?? []).map(obj).whereType<J>().where((v)=>kind(v['list'])=='chatListMain');
+    final p=(chats[id]?['positions'] as List? ?? []).map(obj).whereType<J>().where((v)=>kind(v['list'])==listType);
     return p.isEmpty?BigInt.zero:BigInt.tryParse(p.first['order'].toString())??BigInt.zero;
   }
   void sortChats(){
@@ -191,10 +266,10 @@ class _TelegramAccountState extends State<TelegramAccount> {
     if(loadingChats||!ready)return;
     setState(()=>loadingChats=true);
     try{
-      final list={'@type':'chatListMain'};
+      final list={'@type':listType};
       try{await call('loadChats',{'chat_list':list,'limit':50});}
       on TelegramError catch(e){if(e.code!=404)rethrow;}
-      final data=await call('getChats',{'chat_list':list,'limit':more?min(order.length+50,500):max(50,order.length)});
+      final data=await call('getChats',{'chat_list':list,'limit':more?order.length+50:max(50,order.length)});
       final ids=(data['chat_ids'] as List? ?? []).whereType<int>().toList();
       for(final id in ids){if(!chats.containsKey(id)){chats[id]=await call('getChat',{'chat_id':id});}}
       if(mounted)setState((){sortChats();if(order.isEmpty)order.addAll(ids);});
@@ -205,8 +280,8 @@ class _TelegramAccountState extends State<TelegramAccount> {
     final previous=selected;
     if(previous!=null)await closeChat();
     if(!mounted)return;
-    setState((){selected=id;messages.clear();error='';});
-    try{await call('openChat',{'chat_id':id});await history();}catch(e){report(e);}
+    setState((){selected=id;typing=null;lastTyping=null;messages.clear();error='';});
+    try{await call('openChat',{'chat_id':id});if(selected!=id)return;await history();}catch(e){report(e);}
   }
   Future<void> closeChat() async {
     final id=selected;
@@ -217,7 +292,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
   }
   Future<void> markRead(List<int> ids) async {
     final id=selected;
-    if(id==null||ids.isEmpty)return;
+    if(id==null||ids.isEmpty||!foreground)return;
     try{await call('viewMessages',{'chat_id':id,'message_ids':ids,'source':{'@type':'messageSourceChatHistory'},'force_read':false});}catch(_){}
   }
   Future<void> history({bool more=false}) async {
@@ -245,12 +320,11 @@ class _TelegramAccountState extends State<TelegramAccount> {
     composer.value=next;
   }
   Future<void> editWithAi() async {
-    final api=widget.ai,id=selected,original=composer.text;
-    if(api==null||id==null||busy)return;
-    final result=await openNexAi(context,api,original);
-    if(!mounted||id!=selected||result==null||composer.text!=original)return;
-    if(result.length>4096){report(const TelegramError(400,'Результат превышает 4096 символов.'));return;}
-    composer.text=result;composer.selection=TextSelection.collapsed(offset:result.length);
+    final original=composer.text;
+    if(original.isEmpty||busy)return;
+    final revised=neutralizeLocal(original);
+    final ok=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(scrollable:true,title:const Text('Локальный редактор'),content:SelectableText(revised),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Применить'))]));
+    if(mounted&&ok==true&&composer.text==original)composer.text=revised;
   }
   Future<void> sendText() async {
     final id=selected,value=composer.text.trim();
@@ -333,6 +407,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
       'messagePhoto'||'storyContentPhoto'=>photoFile(obj(content?['photo'])),
       'messageVideo'||'storyContentVideo'=>obj(obj(content?['video'])?['video']),
       'messageDocument'=>obj(obj(content?['document'])?['document']),
+      'messageVoiceNote'=>obj(obj(content?['voice_note'])?['voice']),
       _=>null};
   }
   bool protected(J? m)=>m==null||m['self_destruct_type']!=null||m['ephemeral_content']!=null||obj(m['content'])?['is_secret']==true||m['can_be_saved']==false;
@@ -353,8 +428,12 @@ class _TelegramAccountState extends State<TelegramAccount> {
       final local=obj(result['local']),path=local?['path']?.toString()??'';
       if(local?['is_downloading_completed']!=true||path.isEmpty||!await File(path).exists())throw StateError('Incomplete file');
       if(!mounted)return;
-      if(mediaType=='messageDocument'){
-        await showDialog<void>(context:context,builder:(c)=>AlertDialog(title:const Text('Файл загружен'),content:Text(obj(content['document'])?['file_name']?.toString()??'Документ'),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Закрыть'))]));
+      if(mediaType=='messageVoiceNote'){
+        await Navigator.push(context,MaterialPageRoute(builder:(_)=>_TelegramVoice(path)));
+      }else if(mediaType=='messageDocument'){
+        final name=(obj(content['document'])?['file_name']??'document').toString().split(RegExp(r'[/\\]')).last;
+        if(await File(path).length()>50*1024*1024)throw StateError('File too large');
+        await FilePicker.platform.saveFile(fileName:name,bytes:await File(path).readAsBytes());
       }else{
         await Navigator.of(context).push(MaterialPageRoute(builder:(_)=>_TelegramMedia(title:title,path:path,video:mediaType=='messageVideo'||mediaType=='storyContentVideo')));
       }
@@ -385,7 +464,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
     final label=preview(m);
     return Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
       NexLinkText(label,account:widget.uid,links:messageLinks(m)),
-      if(file!=null&&content!=null&&!protected(m))TextButton.icon(onPressed:busy?null:()=>showMedia(content),icon:const Icon(Icons.play_circle_outline),label:Text(kind(content)=='messageDocument'?'Загрузить файл':'Открыть медиа')),
+      if(file!=null&&content!=null&&!protected(m)&&chats[selected]?['has_protected_content']!=true)TextButton.icon(onPressed:busy?null:()=>showMedia(content),icon:const Icon(Icons.play_circle_outline),label:Text(kind(content)=='messageDocument'?'Загрузить файл':'Открыть медиа')),
     ]);
   }
   Future<void> logoutTelegram() async {
@@ -400,7 +479,7 @@ class _TelegramAccountState extends State<TelegramAccount> {
     }catch(e){report(e);}
   }
   @override void dispose(){
-    input.dispose();composer.dispose();search.dispose();
+    WidgetsBinding.instance.removeObserver(this);typingExpiry?.cancel();searchDelay?.cancel();input.dispose();composer.dispose();search.dispose();
     unawaited(subscription?.cancel()??Future<void>.value());
     final c=client;
     if(c!=null){
@@ -441,35 +520,94 @@ class _TelegramAccountState extends State<TelegramAccount> {
       if(stage=='authorizationStateWaitCode')const Text('Никому не сообщайте код. Вводите его только на этом устройстве.'),
     ])));
   }
-  Widget chatList()=>Column(children:[
-    ListTile(title:const Text('Telegram'),subtitle:Text(connection.isEmpty?'Личные чаты, группы и каналы':connection),trailing:IconButton(tooltip:'Выйти из Telegram',onPressed:logoutTelegram,icon:const Icon(Icons.logout))),
-    TextField(controller:search,onChanged:(_)=>setState((){}),decoration:const InputDecoration(prefixIcon:Icon(Icons.search),hintText:'Поиск загруженных чатов')),
-    if(error.isNotEmpty)Text(error),
-    Expanded(child:RefreshIndicator(onRefresh:()=>loadChats(),child:ListView(children:[
-      for(final id in order.where((id)=>(chats[id]?['title']??'').toString().toLowerCase().contains(search.text.toLowerCase())))
-        ListTile(title:Text(chats[id]?['title']?.toString()??'Telegram'),subtitle:Text(preview(obj(chats[id]?['last_message'])),maxLines:1,overflow:TextOverflow.ellipsis),
-          trailing:(chats[id]?['unread_count'] as int? ?? 0)>0?Text(chats[id]!['unread_count'].toString()):null,onTap:()=>open(id)),
-      TextButton(onPressed:loadingChats?null:()=>loadChats(more:true),child:const Text('Загрузить ещё')),
-    ]))),
-    if(loadingChats)const LinearProgressIndicator()
-  ]);
+  String title(int id)=>id==selfId?'Избранное':chats[id]?['title']?.toString()??'Telegram';
+  String contactTitle(int id){
+    final u=users[id];return [u?['first_name'],u?['last_name']].whereType<String>().where((s)=>s.isNotEmpty).join(' ');
+  }
+  Future<void> openContact(int uid) async{
+    try{final c=await call('createPrivateChat',{'user_id':uid,'force':true});
+      if(mounted){chats[c['id']]=c;await open(c['id']);}
+    }catch(e){report(e);}
+  }
+  Future<void> join(int id)async{
+    if(busy)return;setState(()=>busy=true);
+    try{
+      final r=await call('joinChat',{'chat_id':id});
+      if(mounted)setState(()=>error=switch(kind(r)){'chatJoinResultRequestSent'=>'Заявка отправлена','chatJoinResultGuardBotApprovalRequired'=>'Для вступления требуется проверка бота в Telegram','chatJoinResultDeclined'=>'Заявка отклонена',_=>''});
+    }catch(e){report(e);}finally{if(mounted)setState(()=>busy=false);}
+  }
+  Future<void> messageActions(J m)async{
+    final id=selected,mid=m['id'];if(id==null||mid==null||busy)return;
+    try{
+      final p=await call('getMessageProperties',{'chat_id':id,'message_id':mid});
+      if(!mounted||selected!=id)return;
+      final actions=<String,String>{
+        if(p['can_be_edited']==true&&kind(m['content'])=='messageText')'edit':'Редактировать',
+        if(p['can_be_forwarded']==true && chats[id]?['has_protected_content']!=true)'forward':'Переслать',
+        if(p['can_be_deleted_only_for_self']==true)'delete':'Удалить у себя',
+        if(p['can_be_deleted_for_all_users']==true)'revoke':'Удалить для всех',
+      };
+      if(actions.isEmpty)return;
+      final action=await showModalBottomSheet<String>(context:context,builder:(c)=>SafeArea(child:ListView(shrinkWrap:true,children:[for(final a in actions.entries)ListTile(title:Text(a.value),onTap:()=>Navigator.pop(c,a.key))])));
+      if(!mounted||selected!=id||action==null)return;
+      final args={'chat_id':id,'message_id':mid};
+      if(action=='edit'){
+        var draft=formatted(obj(m['content'])?['text']);
+        final result=await showDialog<String>(context:context,builder:(c)=>AlertDialog(scrollable:true,title:const Text('Редактировать сообщение'),content:TextFormField(initialValue:draft,maxLength:4096,maxLines:null,onChanged:(s)=>draft=s),
+          actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,draft.trim()),child:const Text('Сохранить'))]));
+        if(result==null||result.isEmpty)return;
+        await call('editMessageText',{...args,'input_message_content':{'@type':'inputMessageText','text':textContent(result)}});
+      }else if(action=='forward'){
+        final targets=<int>{if(selfId!=null)selfId!,...chats.keys.where((k)=>(chats[k]?['positions'] as List? ?? []).isNotEmpty)};
+        final to=await showModalBottomSheet<int>(context:context,builder:(c)=>SafeArea(child:ListView.builder(itemCount:targets.length,itemBuilder:(_,i){final target=targets.elementAt(i);return ListTile(title:Text(title(target)),onTap:()=>Navigator.pop(c,target));})));
+        if(to==null)return;
+        final r=await call('forwardMessages',{'chat_id':to,'from_chat_id':id,'message_ids':[mid],'send_copy':false,'remove_caption':false});
+        if((r['messages'] as List?)?.firstOrNull==null)throw const TelegramError(400,'Пересылка недоступна.');
+      }else{
+        final ok=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(title:Text('${actions[action]}?'),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Удалить'))]));
+        if(ok==true)await call('deleteMessages',{'chat_id':id,'message_ids':[mid],'revoke':action=='revoke'});
+      }
+    }catch(e){report(e);}
+  }
+  Widget chatList(){
+    final contacts=widget.contactsOnly,q=search.text.trim().toLowerCase();
+    final ids=contacts?contactIds.where((id)=>contactTitle(id).toLowerCase().contains(q)).toList()
+        :found??<int>{if(!archive&&selfId!=null)selfId!,...order}.where((id)=>title(id).toLowerCase().contains(q)).toList();
+    return Column(children:[
+      ListTile(title:Text(contacts?'Контакты Telegram':archive?'Архив Telegram':'Telegram'),subtitle:Text(connection),trailing:PopupMenuButton<String>(onSelected:(v){if(v=='logout'){logoutTelegram();}else{search.clear();searchVersion++;searchDelay?.cancel();setState((){archive=!archive;found=null;sortChats();});loadChats();}},itemBuilder:(_)=>[
+        if(!contacts)PopupMenuItem(value:'archive',child:Text(archive?'Основные чаты':'Архив')),const PopupMenuItem(value:'logout',child:Text('Выйти из Telegram'))])),
+      TextField(controller:search,onChanged:queryChanged,decoration:InputDecoration(prefixIcon:const Icon(Icons.search),hintText:contacts?'Найти контакт':'Чаты и публичные имена Telegram')),
+      if(error.isNotEmpty)Text(error),
+      Expanded(child:RefreshIndicator(onRefresh:contacts?directorySync:()=>loadChats(),child:ListView.builder(physics:const AlwaysScrollableScrollPhysics(),itemCount:ids.length+(!contacts&&q.isEmpty?1:0),itemBuilder:(_,i){
+        if(i==ids.length)return TextButton(onPressed:loadingChats?null:()=>loadChats(more:true),child:const Text('Загрузить ещё'));
+        final id=ids[i],c=chats[id];
+        return ListTile(title:Text(contacts?contactTitle(id):title(id)),subtitle:contacts?null:Text(preview(obj(c?['last_message'])),maxLines:1,overflow:TextOverflow.ellipsis),
+          trailing:!contacts&&(c?['unread_count'] as int? ?? 0)>0?Text(c!['unread_count'].toString()):null,onTap:()=>contacts?openContact(id):open(id));
+      }))),if(loadingChats)const LinearProgressIndicator()
+    ]);
+  }
   Widget chatView(){
     final id=selected;
+    final group=groups[obj(chats[id]?['type'])?['supergroup_id']];
+    final canJoin=kind(group?['status'])=='chatMemberStatusLeft';
     final sorted=messages.keys.toList()..sort((a,b)=>b.compareTo(a));
     return Column(children:[
-      ListTile(leading:IconButton(onPressed:closeChat,icon:const Icon(Icons.arrow_back)),title:Text(chats[id]?['title']?.toString()??'Telegram'),trailing:Row(mainAxisSize:MainAxisSize.min,children:[if(id!=null)IconButton(tooltip:'Истории',onPressed:()=>stories(id),icon:const Icon(Icons.auto_stories)),IconButton(onPressed:()=>history(),icon:const Icon(Icons.refresh))])),
+      ListTile(leading:IconButton(onPressed:closeChat,icon:const Icon(Icons.arrow_back)),title:Text(title(id!)),subtitle:typing==null?null:Text(typing!),trailing:Row(mainAxisSize:MainAxisSize.min,children:[IconButton(tooltip:'Истории',onPressed:()=>stories(id),icon:const Icon(Icons.auto_stories)),IconButton(onPressed:()=>history(),icon:const Icon(Icons.refresh))])),
       if(error.isNotEmpty)Text(error),
-      Expanded(child:ListView(reverse:true,children:[
-        for(final n in sorted)Align(alignment:messages[n]?['is_outgoing']==true?Alignment.centerRight:Alignment.centerLeft,child:Container(
+      if(canJoin)TextButton(onPressed:busy?null:()=>join(id),child:const Text('Присоединиться')),
+      Expanded(child:ListView.builder(reverse:true,itemCount:sorted.length+1,itemBuilder:(_,i){
+        if(i==sorted.length)return TextButton(onPressed:loadingHistory?null:()=>history(more:true),child:const Text('Загрузить историю'));
+        final n=sorted[i],m=messages[n]!,out=m['is_outgoing']==true;
+        final state=telegramDelivery(m,chats[id]?['last_read_outbox_message_id'] as int? ?? 0);
+        return GestureDetector(onLongPress:()=>messageActions(m),onSecondaryTap:()=>messageActions(m),child:Align(alignment:out?Alignment.centerRight:Alignment.centerLeft,child:Container(
           constraints:const BoxConstraints(maxWidth:420),margin:const EdgeInsets.all(6),padding:const EdgeInsets.all(12),
           decoration:BoxDecoration(color:Theme.of(context).colorScheme.secondaryContainer,borderRadius:BorderRadius.circular(12)),
-          child:messageBody(messages[n]))),
-        TextButton(onPressed:loadingHistory?null:()=>history(more:true),child:const Text('Загрузить историю')),
-      ])),
+          child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.end,children:[messageBody(m),if(state!=null)Text(state,style:Theme.of(context).textTheme.labelSmall)]))));
+      })),
       if(loadingHistory)const LinearProgressIndicator(),
       SafeArea(top:false,child:Row(children:[
         IconButton(onPressed:busy?null:attachment,icon:const Icon(Icons.attach_file)),
-        Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:Theme.of(context).colorScheme.surfaceContainerHighest,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[NexAiButton(onPressed:busy||widget.ai==null?null:editWithAi),Expanded(child:TextField(controller:composer,enabled:!busy,minLines:1,maxLines:5,decoration:const InputDecoration(hintText:'Сообщение',border:InputBorder.none,contentPadding:EdgeInsets.symmetric(vertical:14,horizontal:4)))),NexDictationButton(onPressed:busy?null:dictate)]))),
+        Expanded(child:Container(margin:const EdgeInsets.symmetric(vertical:6),decoration:BoxDecoration(color:Theme.of(context).colorScheme.surfaceContainerHighest,borderRadius:BorderRadius.circular(24)),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[NexAiButton(onPressed:busy?null:editWithAi),Expanded(child:TextField(controller:composer,onChanged:composing,enabled:!busy,minLines:1,maxLines:5,decoration:const InputDecoration(hintText:'Сообщение',border:InputBorder.none,contentPadding:EdgeInsets.symmetric(vertical:14,horizontal:4)))),NexDictationButton(onPressed:busy?null:dictate)]))),
         Padding(padding:const EdgeInsets.symmetric(horizontal:6),child:IconButton.filled(onPressed:busy?null:sendText,icon:const Icon(Icons.send))),
       ])),
     ]);
@@ -501,4 +639,27 @@ class _TelegramMediaState extends State<_TelegramMedia>{
       AspectRatio(aspectRatio:c.value.aspectRatio,child:VideoPlayer(c)),VideoProgressIndicator(c,allowScrubbing:true),IconButton(onPressed:()async{if(c.value.isPlaying){await c.pause();}else{await c.play();}if(mounted)setState((){});},icon:Icon(c.value.isPlaying?Icons.pause:Icons.play_arrow))
     ])));
   }
+}
+
+String? telegramDelivery(J message,int readThrough){
+  if(message['is_outgoing']!=true)return null;
+  return switch(kind(message['sending_state'])){
+    'messageSendingStatePending'=>'Отправляется',
+    'messageSendingStateFailed'=>'Ошибка отправки',
+    _=>(message['id'] as int)<=readThrough?'Прочитано':'Отправлено в Telegram'
+  };
+}
+class _TelegramVoice extends StatefulWidget{
+  final String path;
+  const _TelegramVoice(this.path);
+  @override State<_TelegramVoice> createState()=>_TelegramVoiceState();
+}
+class _TelegramVoiceState extends State<_TelegramVoice>{
+  final player=AudioPlayer();
+  @override void dispose(){unawaited(player.dispose());super.dispose();}
+  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Голосовое сообщение')),body:Center(child:
+    StreamBuilder<PlayerState>(stream:player.onPlayerStateChanged,builder:(_,s)=>IconButton(icon:Icon(s.data==PlayerState.playing?Icons.pause:Icons.play_arrow),onPressed:()async{
+      try{if(player.state==PlayerState.playing){await player.pause();}else if(player.state==PlayerState.paused){await player.resume();}else{await player.play(DeviceFileSource(widget.path));}}
+      catch(_){if(context.mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Ошибка воспроизведения')));}
+    }))));
 }
