@@ -33,6 +33,8 @@ void main(){
    while(DateTime.now().isBefore(deadline)){
     await tester.pump(const Duration(milliseconds:150));
     if(finder.evaluate().isNotEmpty)return;
+    final captureError=find.textContaining('Не удалось отправить запись.');
+    if(captureError.evaluate().isNotEmpty)fail(tester.widget<Text>(captureError.first).data!);
     await tester.runAsync(()=>Future<void>.delayed(const Duration(milliseconds:120)));
    }
    fail('Timed out waiting for $finder');

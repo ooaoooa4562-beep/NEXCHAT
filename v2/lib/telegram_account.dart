@@ -68,7 +68,7 @@ class _TelegramAccountState extends State<TelegramAccount>
   final directoryScroll = ScrollController();
   Timer? readTimer;
   int historyVersion = 0;
-  int? selfId;
+  int? savedChatId;
   final users = <int, J>{}, groups = <int, J>{};
   final contactIds = <int>{};
   List<int>? found;
@@ -132,7 +132,7 @@ class _TelegramAccountState extends State<TelegramAccount>
       final contacts = await call('getContacts');
       if (mounted)
         setState(() {
-          selfId = me['id'];
+          savedChatId = saved['id'];
           chats[saved['id']] = saved;
           contactIds
             ..clear()
@@ -299,7 +299,7 @@ class _TelegramAccountState extends State<TelegramAccount>
             searchDelay?.cancel();
             readTimer?.cancel();
             typingExpiry?.cancel();
-            selfId = null;
+            savedChatId = null;
             found = null;
             ads.clear();
             contactIds.clear();
@@ -1245,7 +1245,7 @@ class _TelegramAccountState extends State<TelegramAccount>
             ])));
   }
 
-  String title(int id) => id == selfId
+  String title(int id) => id == savedChatId
       ? 'Избранное'
       : chats[id]?['title']?.toString() ?? 'Telegram';
   String contactTitle(int id) {
@@ -1349,7 +1349,7 @@ class _TelegramAccountState extends State<TelegramAccount>
         });
       } else if (action == 'forward') {
         final targets = <int>{
-          if (selfId != null) selfId!,
+          if (savedChatId != null) savedChatId!,
           ...chats.keys
               .where((k) => (chats[k]?['positions'] as List? ?? []).isNotEmpty)
         };
@@ -1405,7 +1405,7 @@ class _TelegramAccountState extends State<TelegramAccount>
             .where((id) => contactTitle(id).toLowerCase().contains(q))
             .toList()
         : found ??
-            <int>{if (!archive && selfId != null) selfId!, ...order}
+            <int>{if (!archive && savedChatId != null) savedChatId!, ...order}
                 .where((id) => title(id).toLowerCase().contains(q))
                 .toList();
     return Column(children: [

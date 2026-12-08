@@ -739,32 +739,39 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    final client=HttpClient()..connectionTimeout=const Duration(seconds:20);
    transfer=client;
    try {
-     CapturedMessage? recorded;
-     XFile? chosen;
      if(capture!=null){
-       recorded=await Navigator.push<CapturedMessage>(context,MaterialPageRoute(builder:(_)=>MessageCapture(prefs:widget.prefs,video:capture=='video')));
-       if(recorded==null||!mounted)return;
-     }else if(photo){
+       await Navigator.push<void>(context,MaterialPageRoute(builder:(_)=>MessageCapture(
+         prefs:widget.prefs,video:capture=='video',send:(recording)=>sendMedia(client,recording.name,recording.bytes))));
+       return;
+     }
+     XFile? chosen;
+     if(photo){
        chosen=await ImagePicker().pickImage(source:camera?ImageSource.camera:ImageSource.gallery,maxWidth:widget.outbox.connections.saver?1280:1920,maxHeight:widget.outbox.connections.saver?1280:1920,imageQuality:widget.outbox.connections.saver?68:80);
      }else{
        final pick=await FilePicker.platform.pickFiles(withData:false);
        if(pick!=null)chosen=pick.xFiles.single;
      }
      if(camera)widget.prefs.recordDiagnostic('camera.test');
-     if(!mounted||(chosen==null&&recorded==null))return;
-     if(chosen!=null&&await chosen.length()>maxAttachmentBytes)throw const FormatException('Лимит файла — 8 МиБ');
-     final bytes=recorded?.bytes??await boundedRead(chosen!.openRead(),maxAttachmentBytes);
-     final sealed=await PrivateAttachment.seal(recorded?.name??chosen!.name,bytes,chatId);
-     final fresh=await widget.multi.roster(chatId);
-     if(!await widget.multi.trusted(chatId,fresh)){await prepare();return;}
-     final id=widget.multi.newId();
-     final envelope=await widget.multi.encrypt(await sealed.file.descriptor(),chatId,fresh,messageId:id);
-     if(!mounted||disposed)return;
-     setState(()=>progress=0);
-     await uploadMedia(client,Uri.parse('$base$path/attachments'),widget.token,id,envelope,sealed.ciphertext,
-       mediaProgress,()=>disposed,(n,d)=>widget.outbox.connections.monitor.transfer(n,d,upload:true));
+     if(!mounted||chosen==null)return;
+     if(await chosen.length()>maxAttachmentBytes)throw const FormatException('Лимит файла — 8 МиБ');
+     final bytes=await boundedRead(chosen.openRead(),maxAttachmentBytes);
+     await sendMedia(client,chosen.name,bytes);
    }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Вложение не отправлено. $e')));}
    finally{client.close(force:true);transfer=null;if(mounted)setState((){sending=false;progress=null;});}
+ }
+ Future<void> sendMedia(HttpClient transport,String name,Uint8List bytes) async {
+   final fresh=await widget.multi.roster(chatId);
+   if(!await widget.multi.trusted(chatId,fresh)){
+     if(mounted)await prepare();
+     throw StateError('Состав устройств изменился. Проверьте ключи.');
+   }
+   final sealed=await PrivateAttachment.seal(name,bytes,chatId);
+   final id=widget.multi.newId();
+   final envelope=await widget.multi.encrypt(await sealed.file.descriptor(),chatId,fresh,messageId:id);
+   if(!mounted||disposed)throw StateError('Чат закрыт');
+   setState(()=>progress=0);
+   await uploadMedia(transport,Uri.parse('$base$path/attachments'),widget.token,id,envelope,sealed.ciphertext,
+       mediaProgress,()=>disposed,(n,d)=>widget.outbox.connections.monitor.transfer(n,d,upload:true));
  }
  void mediaProgress(double value){if(mounted && (progress==null || value==1 || (progress!-value).abs()>=.025))setState(()=>progress=value);}
  Future<void> download(Map<String,dynamic> message) async {

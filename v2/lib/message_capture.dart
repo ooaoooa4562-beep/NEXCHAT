@@ -22,7 +22,8 @@ RecordConfig voiceConfig(ChatPrefs p)=>RecordConfig(encoder:AudioEncoder.aacLc,n
 class MessageCapture extends StatefulWidget{
  final ChatPrefs prefs;
  final bool video;
- const MessageCapture({super.key,required this.prefs,required this.video});
+ final Future<void> Function(CapturedMessage) send;
+ const MessageCapture({super.key,required this.prefs,required this.video,required this.send});
  @override State<MessageCapture> createState()=>_MessageCaptureState();
 }
 class _MessageCaptureState extends State<MessageCapture> with WidgetsBindingObserver{
@@ -122,6 +123,18 @@ class _MessageCaptureState extends State<MessageCapture> with WidgetsBindingObse
   try{if(recorder!=null&&await recorder!.isRecording())await recorder!.cancel();}catch(_){}
   await removeOutput();
  }
+ Future<void> sendRecording()async{
+   final data=bytes;
+   if(busy||data==null)return;
+   setState((){busy=true;error=null;});
+   try{
+     final stamp=DateTime.now().millisecondsSinceEpoch;
+     await widget.send(CapturedMessage(widget.video?'nex-video-$stamp.mp4':'nex-voice-$stamp.m4a',data));
+     if(mounted)Navigator.pop(context);
+   }catch(e){
+     if(mounted)setState(()=>error='Не удалось отправить запись. $e');
+   }finally{if(mounted)setState(()=>busy=false);}
+ }
  Future<void> cleanup()async{
   await discard();try{await camera?.dispose();}catch(_){}try{await recorder?.dispose();}catch(_){}
  }
@@ -139,7 +152,7 @@ class _MessageCaptureState extends State<MessageCapture> with WidgetsBindingObse
    if(metadata!=null)Text(metadata!,textAlign:TextAlign.center),
    if(bytes==null)FilledButton.icon(onPressed:busy||widget.video&&camera==null?null:recording?finish:start,icon:Icon(recording?Icons.stop:Icons.fiber_manual_record),label:Text(recording?'Остановить':'Начать запись')),
    if(bytes!=null)...[
-    FilledButton.icon(onPressed:busy?null:()=>Navigator.pop(context,CapturedMessage(widget.video?'nex-video-${DateTime.now().millisecondsSinceEpoch}.mp4':'nex-voice-${DateTime.now().millisecondsSinceEpoch}.m4a',bytes!)),icon:const Icon(Icons.send),label:const Text('Отправить зашифрованное сообщение')),
+    FilledButton.icon(onPressed:busy?null:sendRecording,icon:const Icon(Icons.send),label:const Text('Отправить зашифрованное сообщение')),
     TextButton(onPressed:busy?null:()=>setState((){bytes=null;metadata=null;seconds=0;}),child:const Text('Перезаписать'))
    ],
    TextButton(onPressed:busy?null:()=>Navigator.pop(context),child:const Text('Отмена'))
