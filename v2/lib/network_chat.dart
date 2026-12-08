@@ -55,7 +55,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  Stopwatch? openedChat;
  String? chatListResponse; DateTime? premiumChecked;
  List<dynamic> chats=[]; Map<String,dynamic>? selected; String? error; Timer? timer;
- bool loading=false, telegram=false, aiOpened=false;
+ bool loading=false, telegram=false, telegramOpened=false, aiOpened=false;
  int tab=0;
  bool searching=false;
  String query='';
@@ -70,7 +70,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    if(value!=2&&!telegram)unawaited(refresh());
  }
  void switchAccount(bool value){
-   setState((){telegram=value;tab=0;selected=null;searching=false;query='';searchController.clear();});
+   setState((){telegram=value;if(value)telegramOpened=true;tab=0;selected=null;searching=false;query='';searchController.clear();});
    if(!value)unawaited(refresh());
  }
  void toggleSearch(){
@@ -219,7 +219,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
    ]);
  }
  Widget chatPage(){
-   if(telegram)return TelegramAccount(key:ValueKey(widget.profile['id']),uid:widget.profile['id'].toString(),contactsOnly:tab==1,route:outbox.connections.monitor.route);
+
    if(MediaQuery.sizeOf(context).width<720)return list();
    return Row(children:[SizedBox(width:320,child:list()),const VerticalDivider(width:1),Expanded(child:selected==null?const Center(child:Text('Выберите чат')):LiveChat(opened:openedChat,outbox:outbox,multi:multi,prefs:prefs,key:ValueKey(selected!['id']),chat:selected!,token:widget.token,uid:widget.profile['id'].toString(),embedded:true))]);
  }
@@ -239,9 +239,10 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
        child:Row(mainAxisSize:MainAxisSize.min,children:[Text(title),const Icon(Icons.arrow_drop_down)])):Text(title),
        actions:[if(!aiTab&&!telegram)IconButton(onPressed:toggleSearch,tooltip:'Поиск',icon:Icon(searching?Icons.close:Icons.search))]),
      body:Stack(children:[
-       Positioned.fill(child:IndexedStack(index:aiTab?1:0,children:[
-         aiTab?const SizedBox.shrink():tab==1&&!telegram?contacts():chatPage(),
-         if(aiOpened)NexAiChat(api:ProfileApi(base,widget.token))else const SizedBox.shrink()
+       Positioned.fill(child:IndexedStack(index:aiTab?1:telegram?2:0,children:[
+         aiTab||telegram?const SizedBox.shrink():tab==1?contacts():chatPage(),
+         if(aiOpened)NexAiChat(api:ProfileApi(base,widget.token))else const SizedBox.shrink(),
+         if(telegramOpened)TelegramAccount(key:ValueKey(widget.profile['id']),uid:widget.profile['id'].toString(),active:telegram&&!aiTab,contactsOnly:telegram&&tab==1,route:outbox.connections.monitor.route)else const SizedBox.shrink()
        ])),
        if(prefs.frameMetrics)Positioned(left:0,right:0,top:0,child:IgnorePointer(child:PerformanceOverlay.allEnabled()))
      ]),

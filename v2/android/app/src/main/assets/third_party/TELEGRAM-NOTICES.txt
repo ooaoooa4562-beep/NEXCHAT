@@ -1,0 +1,7 @@
+NEXCHAT is an unofficial Telegram API client.
+TDLib: https://github.com/tdlib/td/tree/bc9c263e2bfee06aaab41e82db51a103376030bc
+Copyright Aliaksei Levin (levlam@telegram.org), Arseny Smirnov (arseny30@gmail.com) 2014-2026.
+Boost Software License 1.0 — see TDLib-LICENSE.txt.
+OpenSSL 3.5.10: https://github.com/openssl/openssl/tree/openssl-3.5.10
+Copyright The OpenSSL Project Authors. Apache License 2.0 — see OpenSSL-LICENSE.txt.
+Telegram API Terms of Service: https://core.telegram.org/api/terms
