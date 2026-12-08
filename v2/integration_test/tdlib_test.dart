@@ -22,6 +22,9 @@ void main() {
                 .call('setLogVerbosityLevel', {'new_verbosity_level': 0});
             final version = await client.call('getOption', {'name': 'version'});
             expect(version['value'], matches(RegExp(r'^\d+\.\d+')));
+            if(TelegramAccount.apiId<=0 || TelegramAccount.apiHash.isEmpty){
+              expect((await client.call('getAuthorizationState'))['@type'],'authorizationStateWaitTdlibParameters');continue;
+            }
             final waitPhone = client.updates.firstWhere((u) =>
                 u['@type'] == 'updateAuthorizationState' &&
                 u['authorization_state']?['@type'] ==

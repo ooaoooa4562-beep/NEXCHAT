@@ -1,9 +1,16 @@
 name: NEXCHAT Telegram native builds
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['v2/lib/telegram_*.dart', 'v2/integration_test/tdlib_test.dart', '.github/workflows/telegram-experimental.yml']
+  workflow_call:
+    inputs:
+      artifact_name:
+        type: string
+        default: nexchat-telegram-apk
+    secrets:
+      TELEGRAM_API_ID:
+        required: false
+      TELEGRAM_API_HASH:
+        required: false
 permissions:
   contents: read
 env:
@@ -83,12 +90,14 @@ jobs:
           TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: |
-          [[ "$TG_API_ID" =~ ^[1-9][0-9]*$ && "$TG_API_HASH" =~ ^[a-fA-F0-9]{32}$ ]]
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            [[ "$TG_API_ID" =~ ^[1-9][0-9]*$ && "$TG_API_HASH" =~ ^[a-fA-F0-9]{32}$ ]]
+          fi
           flutter pub get
           python3 tool/fix_android_webview.py
           flutter analyze --no-pub
           flutter test --no-pub test
-          flutter build apk --no-pub --debug --dart-define=TELEGRAM_API_ID="$TG_API_ID" --dart-define=TELEGRAM_API_HASH="$TG_API_HASH"
+          bash tool/build_tdlib_android.sh
           python - <<'PY'
           from zipfile import ZipFile
           with ZipFile('build/app/outputs/flutter-apk/app-debug.apk') as apk:
@@ -97,7 +106,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: nexchat-telegram-apk
+          name: ${{ inputs.artifact_name || 'nexchat-telegram-apk' }}
           path: v2/build/app/outputs/flutter-apk/app-debug.apk
           if-no-files-found: error
       - name: Enable emulator acceleration
@@ -113,4 +122,6 @@ jobs:
           api-level: 35
           arch: x86_64
           working-directory: v2
-          script: bash tool/test_tdlib_android.sh
+          script: |
+            flutter test --no-pub integration_test/startup_test.dart integration_test/browser_test.dart -d emulator-5554
+            bash tool/test_tdlib_android.sh
