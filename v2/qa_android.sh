@@ -33,9 +33,24 @@ adb uninstall com.nexchat.nexchat | tee qa-report/isolated-reinstall.txt
   done
   exit 1
 ) >qa-report/microphone-permission.txt 2>&1 &
+# Independent speed/typing/delivery suite, before media tests.
+set +e
+flutter test integration_test/chat_performance_test.dart -d emulator-5554 \
+  --dart-define=NEXCHAT_QA_TIMINGS=true \
+  --dart-define=API_URL=https://10.0.2.2:8443 \
+  --dart-define=QA_CA="$(base64 -w0 /tmp/nexqa.crt)" 2>&1 | tee qa-report/chat-performance.txt
+perf_status=$?
+grep 'NEXCHAT_PERF' qa-report/chat-performance.txt >qa-report/performance-metrics.txt || true
+adb shell am force-stop com.nexchat.nexchat
+adb shell pm clear com.nexchat.nexchat
+adb shell pm grant com.nexchat.nexchat android.permission.RECORD_AUDIO
 # A separate test build connects only to the isolated local TLS server.
 # The CA override lives exclusively inside integration_test, not production code.
 flutter test integration_test/chat_roundtrip_test.dart -d emulator-5554 \
   --dart-define=NEXCHAT_QA_TIMINGS=true \
   --dart-define=API_URL=https://10.0.2.2:8443 \
   --dart-define=QA_CA="$(base64 -w0 /tmp/nexqa.crt)" 2>&1 | tee qa-report/chat-roundtrip.txt
+roundtrip_status=$?
+set -e
+printf 'performance=%s\nroundtrip=%s\n' "$perf_status" "$roundtrip_status" | tee qa-report/suite-status.txt
+if [[ "$perf_status" != 0 || "$roundtrip_status" != 0 ]]; then exit 1; fi

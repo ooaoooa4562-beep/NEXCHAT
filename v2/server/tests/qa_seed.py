@@ -15,7 +15,7 @@ import main
 with main.db() as conn:
     for migration in sorted((Path(__file__).resolve().parents[1] / "migrations").glob("*.sql")):
         conn.execute(migration.read_text())
-    for user in ("qa_alice", "qa_bob"):
+    for user in ("qa_alice", "qa_bob", "qa_perf_a", "qa_perf_b"):
         conn.execute("INSERT INTO users(email,username,password_hash,email_verified) VALUES (%s,%s,%s,true)",
                      (user+"@example.org",user,main.ph.hash("QA-only-password-2026!")))
 print("QA database migrated and two synthetic accounts seeded")
