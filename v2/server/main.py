@@ -302,7 +302,7 @@ def history_access(conn, token, chat):
     if not row[1]:
         raise HTTPException(404, "Chat not found")
     if not row[2]:
-        raise HTTPException(403, "Approve this device first")
+        raise HTTPException(403, "Register this device first")
     return row[0]
 
 
@@ -1166,14 +1166,17 @@ def register_device(data:DeviceRegister,credentials=Depends(bearer)):
         if row:
             if row[1]=="revoked" or row[2]!=data.encryption_key: raise HTTPException(409,"Device revoked or key mismatch")
             did,state=row[:2]
+            # An authenticated, key-proving registration activates an older
+            # pending device. Revoked keys above remain permanently rejected.
+            if state=="pending":
+                conn.execute("UPDATE e2ee_devices SET state='active' WHERE id=%s",(did,))
+                state="active"
         else:
-            count=conn.execute("SELECT count(*) FROM e2ee_devices WHERE user_id=%s",(uid,)).fetchone()[0]
             active=conn.execute("SELECT count(*) FROM e2ee_devices WHERE user_id=%s AND state IN ('pending','active')",(uid,)).fetchone()[0]
             if active>=5: raise HTTPException(409,"Device limit reached")
-            if count and not conn.execute("SELECT 1 FROM e2ee_devices WHERE user_id=%s AND state='active'",(uid,)).fetchone(): raise HTTPException(409,"No trusted device remains")
-            legacy=conn.execute("SELECT e2ee_public_key FROM users WHERE id=%s",(uid,)).fetchone()[0]
-            if count==0 and legacy and legacy!=data.encryption_key: raise HTTPException(409,"Use original encryption device first")
-            state="active" if count==0 else "pending"
+            # Account authentication is now the device authorization boundary.
+            # Historical ciphertext is never rewrapped for a new device.
+            state="active"
             try:
                 did=conn.execute("INSERT INTO e2ee_devices(user_id,encryption_key,signing_key,label,state) VALUES (%s,%s,%s,%s,%s) RETURNING id",(uid,data.encryption_key,data.signing_key,data.label,state)).fetchone()[0]
             except UniqueViolation: raise HTTPException(409,"Device key already registered")

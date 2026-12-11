@@ -468,7 +468,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  replyBaseline=false;generation++;retry?.cancel();subscription?.close();subscription=null;
  try{
   final device=widget.multi.device?['state']=='active'?widget.multi.device!:await widget.multi.register('NEXCHAT / ${Platform.operatingSystem}');
-  if(device['state']!='active')throw StateError('Подтвердите это устройство в разделе доверенных устройств на старом устройстве.');
+  if(device['state']!='active')throw StateError('Не удалось активировать устройство. Обновите приложение или повторите вход.');
   widget.outbox.connections.warm();
   final roster=await widget.multi.roster(chatId);
   if(roster.any((d)=>d['chat_secret']==true))resolvedSecret=true;
@@ -566,7 +566,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   final List<String> ids;
   if(frame is Map && frame['type']=='window'){
     if(frame['keys']!=safetyCode){
-      setState((){verifiedRoster=null;localPin=null;connected=false;keyError='Изменились ключи. Проверяем устройства…';});
+      setState((){verifiedRoster=null;localPin=null;connected=false;messages=[];hasSnapshot=false;peerTyping=false;keyError='Обновляем ключи устройств…';});
       cache.clearWindow();previewPin=null;rowVersions.clear();resumeKeys=null;wire.clear();decoded.clear();older.clear();window=[];
       generation++;subscription?.close();subscription=null;scheduleReconnect(prepare);return;
     }
@@ -763,7 +763,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
    final fresh=await widget.multi.roster(chatId);
    if(!await widget.multi.trusted(chatId,fresh)){
      if(mounted)await prepare();
-     throw StateError('Состав устройств изменился. Проверьте ключи.');
+     if(!await widget.multi.trusted(chatId,fresh))throw StateError('Не удалось обновить ключи устройств.');
    }
    final sealed=await PrivateAttachment.seal(name,bytes,chatId);
    final id=widget.multi.newId();

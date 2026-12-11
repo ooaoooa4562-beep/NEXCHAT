@@ -81,8 +81,9 @@ class MultiE2ee {
   for(final d in rows){for(final k in ['encryption_key','signing_key']){final v=d[k] as String;if(base64Decode(v).length!=32||base64Encode(base64Decode(v))!=v)throw StateError('Некорректный ключ');}}
   return rows..sort((a,b)=>(a['id'] as String).compareTo(b['id'] as String));
  }
- // Pin the first authenticated roster only for ordinary chats. A stored pin
- // always wins, including pins written by versions that required comparison.
+ // Account-authenticated device enrollment: ordinary chats accept roster
+ // additions/removals automatically, but never replace a known device key.
+ // Secret chats still require explicit comparison on any roster change.
  final _negotiating = <String,Future<bool>>{};
  Future<bool> establish(String chat,List<Map<String,dynamic>> rows,{required bool secret}) async {
    final previous=_negotiating[chat]??Future.value(false);
@@ -94,8 +95,13 @@ class MultiE2ee {
  Future<bool> _establish(String chat,List<Map<String,dynamic>> rows,bool secret) async {
    final pinned=await storage.read(key:pinKey(chat));
    final code=await fingerprint(chat,rows);
-   if(pinned!=null)return pinned==code;
-   if(secret || (await remembered(chat)).isNotEmpty)return false;
+   if(pinned==code)return true;
+   if(secret)return false;
+   final past=await remembered(chat);
+   final oldOwners=past.values.map((d)=>(d as Map)['user_id']).toSet();
+   final newOwners=rows.map((d)=>d['user_id']).toSet();
+   if(past.isNotEmpty&&(oldOwners.length!=newOwners.length||!oldOwners.containsAll(newOwners)))return false;
+   // trust() rejects changes to previously recorded device identities/keys.
    await trust(chat,rows);
    return true;
  }

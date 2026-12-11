@@ -116,7 +116,7 @@ class _AccountSettingsState extends State<AccountSettings> {
     const Divider(height:24),
     ListTile(leading:const Icon(Icons.brightness_6),title:const Text('Переключить тему'),onTap:widget.toggleTheme),
     SwitchListTile(secondary:const Icon(Icons.battery_saver),title:const Text('Энергосбережение'),value:widget.prefs.saver,onChanged:(value){setState(()=>widget.prefs.saver=value);widget.prefs.save();}),
-    if(widget.openDevices!=null)ListTile(leading:const Icon(Icons.devices),title:const Text('Доверенные устройства'),onTap:widget.openDevices),
+    if(widget.openDevices!=null)ListTile(leading:const Icon(Icons.devices),title:const Text('Устройства и сеансы'),onTap:widget.openDevices),
     if(widget.allowLogout)ListTile(leading:const Icon(Icons.logout),title:const Text('Выйти из аккаунта'),onTap:busy?null:()=>Navigator.pop(context,{'logout':true})),
     const Divider(height:24),
     ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),

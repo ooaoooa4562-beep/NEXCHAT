@@ -22,19 +22,18 @@ class _DeviceSettingsState extends State<DeviceSettings>{
   }catch(e){if(mounted)setState(()=>error=e.toString());}
   finally{if(mounted)setState(()=>busy=false);}
  }
- Future<void> showCode(Map<String,dynamic> d,{bool approve=false}) async{
+ Future<void> showCode(Map<String,dynamic> d) async{
   late final String code;
   try{code=await multi.deviceCode(d);}catch(e){if(mounted)setState(()=>error=e.toString());return;}
   if(!mounted)return;
-  final yes=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
-   title:Text(approve?'Подтверждение нового устройства':'Код устройства'),
+  await showDialog<bool>(context:context,builder:(c)=>AlertDialog(
+   title:const Text('Код устройства'),
    content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
-    const Text('Сравните весь код с кодом на новом устройстве лично. Никогда не подтверждайте чужое устройство.'),
+    const Text('Код позволяет проверить ключи этого устройства. Ручное подтверждение для входа больше не требуется.'),
     const SizedBox(height:12),SelectableText(code,textAlign:TextAlign.center,style:const TextStyle(fontFamily:'monospace',fontSize:18))
    ])),
-   actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Закрыть')),if(approve)FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Коды совпадают'))]
+   actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Закрыть'))]
   ));
-  if(yes==true&&approve&&mounted)await perform(d,'approve');
  }
  Future<void> perform(Map<String,dynamic> d,String action) async{
   if(busy)return;
@@ -48,14 +47,13 @@ class _DeviceSettingsState extends State<DeviceSettings>{
  }
  @override Widget build(BuildContext context){
   final active=multi.device?['state']=='active';
-  return Scaffold(appBar:AppBar(title:const Text('Доверенные устройства'),actions:[IconButton(onPressed:busy?null:reload,icon:const Icon(Icons.refresh))]),body:ListView(padding:const EdgeInsets.all(16),children:[
-   const Text('До 5 устройств. Новое устройство необходимо подтвердить на старом. После изменения состава устройств участники чата повторно сверяют код безопасности.'),
+  return Scaffold(appBar:AppBar(title:const Text('Устройства и сеансы'),actions:[IconButton(onPressed:busy?null:reload,icon:const Icon(Icons.refresh))]),body:ListView(padding:const EdgeInsets.all(16),children:[
+   const Text('До 5 устройств. После входа новое устройство активируется автоматически. Проверяйте список сеансов и отключайте незнакомые устройства. Секретные чаты сохраняют сверку кода безопасности.'),
    if(busy)const LinearProgressIndicator(),
    if(error!=null)Text(error!,style:TextStyle(color:Theme.of(context).colorScheme.error)),
    for(final d in rows)Card(child:Column(children:[
-    ListTile(leading:const Icon(Icons.devices),title:Text(d['label'].toString()),subtitle:Text('${d['current']==true?'Это устройство · ':''}${switch(d['state']){'active'=>'Подтверждено','pending'=>'Ожидает подтверждения',_=>'Отозвано'}}')),
+    ListTile(leading:const Icon(Icons.devices),title:Text(d['label'].toString()),subtitle:Text('${d['current']==true?'Это устройство · ':''}${switch(d['state']){'active'=>'Активно','pending'=>'Активируется при входе',_=>'Отозвано'}}')),
     if(d['current']==true&&d['state']!='revoked')TextButton(onPressed:busy?null:()=>showCode(d),child:const Text('Показать код устройства')),
-    if(active&&d['current']!=true&&d['state']=='pending')TextButton(onPressed:busy?null:()=>showCode(d,approve:true),child:const Text('Подтвердить')),
     if(active&&d['current']!=true&&d['state']!='revoked')TextButton(onPressed:busy?null:()=>revoke(d),child:const Text('Отозвать')),
    ]))
   ]));

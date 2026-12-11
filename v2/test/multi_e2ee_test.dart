@@ -33,6 +33,17 @@ void main(){
    expect(envelope,isNot(contains('private note')));
    expect(await a.decrypt(envelope,'saved-chat','saved',rows),'private note');
  });
+ test('Ordinary chats accept new authenticated devices, secret chats still require comparison',()async{
+  final a=await makeDevice('alice','a1'),b=await makeDevice('bob','b1'),b2=await makeDevice('bob','b2');
+  final old=[await entry(a),await entry(b)];
+  final next=[...old,await entry(b2)];
+  expect(await a.establish('ordinary',old,secret:false),isTrue);
+  await a.trust('secret',old);
+  expect(await a.establish('ordinary',next,secret:false),isTrue);
+  expect(await a.establish('secret',next,secret:true),isFalse);
+  final changed=next.map((d)=>d['id']=='b1'?{...d,'signing_key':next.last['signing_key']}:d).toList();
+  await expectLater(a.establish('ordinary',changed,secret:false),throwsA(anything));
+ });
  test('All verified devices get individual signed ciphertext; later devices cannot read earlier messages',()async{
   final a=await makeDevice('alice','a1'),a2=await makeDevice('alice','a2'),b=await makeDevice('bob','b1'),newDevice=await makeDevice('bob','b2');
   final rows=[await entry(a),await entry(a2),await entry(b)];

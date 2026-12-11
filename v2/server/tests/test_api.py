@@ -204,27 +204,43 @@ def test_private_chat_lifecycle(api):
     assert api.get(f"/chats/{chat}/key",headers=b).json()["key"] == legacy
 
 
-def test_pair_and_revoke_device(api):
+def test_new_device_can_send_without_approval_and_revocation_still_works(api):
     uid, first = account("primary")
     _, peer = account("friend")
     actor, key = device(api, first)
-    device(api, peer)
+    recipient, _ = device(api, peer)
     chat = api.post("/chats",headers=auth(first),json={"username":"friend"}).json()["id"]
     path = f"/chats/{chat}/messages"
     with main.db() as conn:
         second = main.session(conn, uid)["access_token"]
-    pending, _ = device(api, second)
-    assert pending["state"] == "pending"
-    assert api.get(path,headers=auth(second)).status_code == 403
+    newcomer, new_key = device(api, second)
+    assert newcomer["state"] == "active"
+    assert api.get(path,headers=auth(second)).status_code == 200
+    roster = api.get(f"/chats/{chat}/devices",headers=auth(second)).json()
+    assert {r["id"] for r in roster} == {actor["id"],recipient["id"],newcomer["id"]}
+    logical = str(uuid4())
+    box = main.canonical({"v":1,"n":b64(os.urandom(12)),"t":b64(os.urandom(16)),"c":b64(os.urandom(8))})
+    payload = main.canonical({"id":logical,"sender":newcomer["id"],"boxes":{r["id"]:box for r in roster}})
+    envelope = main.canonical({"v":2,"payload":payload,"sig":signature(new_key,["NEXCHAT/message/v2",chat,payload])})
+    response = api.post(path,headers=auth(second),json={"body":envelope,"retry_id":logical})
+    assert response.status_code == 201,response.text
     rows = api.get("/e2ee/devices",headers=auth(first)).json()
-    target = next(d for d in rows if d["id"] == pending["id"])
-    for verb in ("approve","revoke"):
-        parts = ["NEXCHAT/device/action/v2",main.digest(first),verb,actor["id"],
-                 target["id"],target["encryption_key"],target["signing_key"]]
-        response = api.post(f"/e2ee/devices/{target['id']}/{verb}",headers=auth(first),
-                            json={"signature":signature(key,parts)})
-        assert response.is_success
-        assert api.get(path,headers=auth(second)).status_code == (200 if verb=="approve" else 401)
+    target = next(d for d in rows if d["id"] == newcomer["id"])
+    # Simulate an older application's pending device, then register again.
+    with main.db() as conn:
+        conn.execute("UPDATE e2ee_devices SET state='pending' WHERE id=%s",(target["id"],))
+    assert api.get(path,headers=auth(second)).status_code == 403
+    proof = signature(new_key,["NEXCHAT/device/register/v2",main.digest(second),target["encryption_key"],target["signing_key"]])
+    registration={"encryption_key":target["encryption_key"],"signing_key":target["signing_key"],"signature":proof,"label":"QA"}
+    assert api.put("/e2ee/device",headers=auth(second),json=registration).json()["state"] == "active"
+    parts = ["NEXCHAT/device/action/v2",main.digest(first),"revoke",actor["id"],
+             target["id"],target["encryption_key"],target["signing_key"]]
+    assert api.post(f"/e2ee/devices/{target['id']}/revoke",headers=auth(first),json={"signature":signature(key,parts)}).is_success
+    assert api.get(path,headers=auth(second)).status_code == 401
+    with main.db() as conn:
+        third = main.session(conn,uid)["access_token"]
+    registration["signature"]=signature(new_key,["NEXCHAT/device/register/v2",main.digest(third),target["encryption_key"],target["signing_key"]])
+    assert api.put("/e2ee/device",headers=auth(third),json=registration).status_code == 409
 
 
 def test_session_maintenance_only_expires_elapsed_sessions(api):
