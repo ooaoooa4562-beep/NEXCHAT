@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:nexchat/media_queue.dart';
+import 'package:nexchat/connection_manager.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -110,6 +113,37 @@ void main(){
     expect(cache.resume('pin'),isNull);
     cache.forgetMemory();
     expect(cache.peek(),isNull);
+  });
+  test('Encrypted media survives queue restart and rejects a damaged sidecar before connecting',()async{
+    final dir=await Directory.systemTemp.createTemp('media-queue-');
+    addTearDown(()=>dir.delete(recursive:true));
+    final rows=[await entry(await makeDevice('alice','a1')),await entry(await makeDevice('bob','b1'))];
+    final multi=ReadyChat(rows);
+    await multi.trust('chat',rows);
+    final cm=ConnectionManager('https://localhost','test');
+    addTearDown(cm.dispose);
+    int connections=0;
+    MediaQueue create()=>MediaQueue(multi,cm,directory:dir,makeClient:(){connections++;throw StateError('No network expected');});
+    final first=create()..pause(true);
+    await first.enqueue('chat','private.m4a',Uint8List.fromList(utf8.encode('confidential voice bytes')));
+    expect(first.has('chat'),isTrue);
+    await expectLater(first.enqueue('chat','another.m4a',Uint8List(1)),throwsStateError);
+    first.dispose();
+    final sidecar=await dir.list(recursive:true).where((f)=>f.path.endsWith('.enc')).single as File;
+    final bytes=await sidecar.readAsBytes();
+    expect(latin1.decode(bytes),isNot(contains('confidential voice bytes')));
+    bytes[0]^=1;
+    await sidecar.writeAsBytes(bytes,flush:true);
+    final next=create();
+    addTearDown(next.dispose);
+    final failed=Completer<void>();
+    next.addListener((){if(next.failed('chat')&&!failed.isCompleted)failed.complete();});
+    await next.start();
+    await failed.future.timeout(const Duration(seconds:10));
+    expect(connections,0);
+    await next.discard('chat');
+    expect(next.has('chat'),isFalse);
+    expect(await sidecar.exists(),isFalse);
   });
   test('Two queued messages survive restart and a lost response without re-encryption',()async{
     final a=await makeDevice('alice','a1'),b=await makeDevice('bob','b1');

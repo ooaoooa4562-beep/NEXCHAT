@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'multi_e2ee.dart';
+import 'media_queue.dart';
 import 'connection_manager.dart';
 import 'outbox_journal.dart';
 import 'secure_store.dart';
@@ -18,6 +19,7 @@ class ChatOutbox extends ChangeNotifier {
   final http.Client client;
   final MultiE2ee multi;
   late final connections = ConnectionManager(multi.base, multi.token);
+  late final media=MediaQueue(multi,connections,directory:directory);
   final _historyMemory = <String, ChatCache>{};
   int _historyEpoch = 0;
   bool _warmingHistory = false;
@@ -31,6 +33,8 @@ class ChatOutbox extends ChangeNotifier {
     }
     return entry;
   }
+
+  ChatRow? lastPreview(String chat)=>_historyMemory[chat]?._preview?.rows.lastOrNull;
 
   void clearHistoryMemory() {
     _historyEpoch++;
@@ -176,7 +180,7 @@ class ChatOutbox extends ChangeNotifier {
     });
     wake();
   }
-  @override void dispose(){stopped=true;connections.dispose();clearHistoryMemory();multi.closeTransport();client.close();retry?.cancel();acknowledgements.close();super.dispose();}
+  @override void dispose(){stopped=true;media.dispose();connections.dispose();clearHistoryMemory();multi.closeTransport();client.close();retry?.cancel();acknowledgements.close();super.dispose();}
 }
 
 class ChatCache {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -28,6 +29,11 @@ class PrivateAttachment {
   static Future<({PrivateAttachment file, Uint8List ciphertext})> seal(
       String name, Uint8List bytes, String chat) async {
     if (bytes.isEmpty || bytes.length > maxAttachmentBytes) throw const FormatException('Размер файла от 1 байта до 8 МиБ');
+    if(bytes.length>=256*1024)return Isolate.run(()=>_seal(name,bytes,chat));
+    return _seal(name,bytes,chat);
+  }
+  static Future<({PrivateAttachment file, Uint8List ciphertext})> _seal(
+      String name, Uint8List bytes, String chat) async{
     final key = await _aes.newSecretKey();
     final box = await _aes.encrypt(bytes, secretKey: key, aad: _context(chat));
     return (file: PrivateAttachment(attachmentName(name), bytes.length, key), ciphertext: box.concatenation());
@@ -51,6 +57,10 @@ class PrivateAttachment {
 
   Future<Uint8List> open(Uint8List bytes, String chat) async {
     if (bytes.length != size + 28) throw const FormatException('Неверный размер файла');
+    if(bytes.length>=256*1024)return Isolate.run(()=>_open(bytes,chat));
+    return _open(bytes,chat);
+  }
+  Future<Uint8List> _open(Uint8List bytes,String chat)async{
     final box = SecretBox.fromConcatenation(bytes, nonceLength:12, macLength:16);
     return Uint8List.fromList(await _aes.decrypt(box, secretKey:key, aad:_context(chat)));
   }
@@ -93,39 +103,43 @@ Future<Uint8List> boundedRead(Stream<List<int>> source, int limit) async {
 /// Keep the same signed envelope and ciphertext across all retries.
 Future<void> uploadMedia(HttpClient client, Uri uri, String token, String id,
     String envelope, Uint8List ciphertext, void Function(double) progress,
-    bool Function() cancelled, void Function(int, Duration) sample) async {
+    bool Function() cancelled, void Function(int, Duration) sample,{int startOffset=0,Future<void> Function(int)? checkpoint}) async {
   if (uri.scheme != 'https') throw StateError('Требуется HTTPS');
   final header = utf8.encode(envelope);
   if (header.length > 48000) throw const FormatException('Слишком большой конверт');
   final prefix = ByteData(4)..setUint32(0,header.length);
-  final packet = Uint8List(4 + header.length + ciphertext.length)
-    ..setRange(0,4,prefix.buffer.asUint8List())
-    ..setRange(4,4+header.length,header)
-    ..setRange(4+header.length,4+header.length+ciphertext.length,ciphertext);
-  var offset=0, failures=0, restarts=0;
-  while(offset<packet.length && !cancelled()){
-    final end=(offset+512*1024).clamp(0,packet.length);
+  final meta=Uint8List(4+header.length)..setRange(0,4,prefix.buffer.asUint8List())..setRange(4,4+header.length,header);
+  final total=meta.length+ciphertext.length;
+  if(startOffset<0||startOffset>=total||startOffset%(512*1024)!=0)throw const FormatException('Invalid resume offset');
+  var offset=startOffset, failures=0, restarts=0;
+  while(offset<total && !cancelled()){
+    final end=(offset+512*1024).clamp(0,total);
     final clock=Stopwatch()..start();
-    final target=uri.replace(path:'${uri.path}/$id',queryParameters:{'offset':'$offset','total':'${packet.length}'});
+    final target=uri.replace(path:'${uri.path}/$id',queryParameters:{'offset':'$offset','total':'${total}'});
     try {
       final request=await client.putUrl(target).timeout(const Duration(seconds:20));
       request.followRedirects=false;
       request.headers.set(HttpHeaders.authorizationHeader,'Bearer $token');
       request.headers.contentType=ContentType.binary;
       request.contentLength=end-offset;
-      request.add(Uint8List.sublistView(packet,offset,end));
+      if(offset==0)request.add(meta);
+      request.add(Uint8List.sublistView(ciphertext,offset==0?0:offset-meta.length,end-meta.length));
       final response=await request.close().timeout(const Duration(seconds:40));
       final bytes=await boundedRead(response.timeout(const Duration(seconds:10)),4096);
       if(response.statusCode==404 && offset==0){
         await uploadEncryptedFile(client,uri,token,envelope,ciphertext,progress);
-        sample(packet.length,clock.elapsed);return;
+        sample(total,clock.elapsed);return;
       }
       if(response.statusCode==410 && offset>0 && restarts++<2){offset=0;continue;}
       if(response.statusCode==408||response.statusCode==429||response.statusCode>=500)throw const SocketException('Повтор передачи');
       if(response.statusCode!=200)throw StateError('Загрузка: HTTP ${response.statusCode}');
       final result=jsonDecode(utf8.decode(bytes));
-      if(result is! Map||result['offset']!=end||(end==packet.length&&result['id'] is! String))throw const FormatException();
-      sample(end-offset,clock.elapsed);offset=end;failures=0;progress(offset/packet.length);
+      if(result is! Map||result['offset'] is! int)throw const FormatException();
+      final next=result['offset'] as int;
+      if(next<end||next>total||(next<total&&next%(512*1024)!=0)||(next==total&&result['id'] is! String))throw const FormatException();
+      sample(end-offset,clock.elapsed);offset=next;failures=0;
+      if(offset<total)await checkpoint?.call(offset);
+      progress(offset/total);
       continue;
     } on IOException {if(cancelled()||++failures>4)rethrow;}
       on TimeoutException {if(cancelled()||++failures>4)rethrow;}

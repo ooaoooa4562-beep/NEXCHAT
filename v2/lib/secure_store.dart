@@ -4,11 +4,13 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 class SecureStore {
   const SecureStore();
   static const _backend = FlutterSecureStorage();
-  static Future<void> _pending = Future.value();
+  static Future<void>? _pending;
 
   Future<T> _run<T>(Future<T> Function() operation) {
-    final result = _pending.then((_) => operation());
-    _pending = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    final result = (_pending??Future<void>.value()).then((_) => operation());
+    final tail = result.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    _pending=tail;
+    tail.whenComplete((){if(identical(_pending,tail))_pending=null;});
     return result;
   }
 

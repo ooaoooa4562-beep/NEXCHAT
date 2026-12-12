@@ -18,7 +18,7 @@ class OutboxJournal {
   final String path,scope;
   final List<int> key;
 
-  static Future<OutboxJournal> open(NexE2ee core,{Directory? directory})async{
+  static Future<OutboxJournal> open(NexE2ee core,{Directory? directory,bool media=false})async{
     final root=directory??await getApplicationSupportDirectory();
     final scope=core.userId;
     final dir=Directory('${root.path}/outbox/${base64Url.encode(utf8.encode(scope))}');
@@ -26,8 +26,8 @@ class OutboxJournal {
     final identity=await core.identity();
     final secret=await Hkdf(hmac:Hmac.sha256(),outputLength:32).deriveKey(
       secretKey:SecretKey(await identity.extractPrivateKeyBytes()),
-      nonce:utf8.encode(scope),info:utf8.encode('NEXCHAT/local-outbox/v1'));
-    return OutboxJournal._('${dir.path}/queue.sqlite',scope,await secret.extractBytes());
+      nonce:utf8.encode(scope),info:utf8.encode(media?'NEXCHAT/media-outbox/v1':'NEXCHAT/local-outbox/v1'));
+    return OutboxJournal._(media?'${dir.path}/media.sqlite':'${dir.path}/queue.sqlite',scope,await secret.extractBytes());
   }
   Future<List<_Row>> load()=>_onWorker(path,scope,key,null,[]);
   Future<void> commit(List<_Row> writes,List<String> deletes)async{
