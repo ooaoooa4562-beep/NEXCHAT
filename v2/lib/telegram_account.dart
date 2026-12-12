@@ -1,12 +1,12 @@
 import 'dart:async';
-import 'dart:convert';
+import 'telegram_session.dart';
 import 'dart:io';
 import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:qr_flutter/qr_flutter.dart';
-import 'secure_store.dart';
+import 'telegram_avatar.dart';
 import 'telegram_native.dart';
 import 'nex_browser.dart';
 import 'nex_ai.dart';
@@ -43,8 +43,9 @@ class TelegramAccount extends StatefulWidget {
 
 class _TelegramAccountState extends State<TelegramAccount>
     with WidgetsBindingObserver {
-  static final Map<String, Future<void>> _closing = {};
-  static const store = SecureStore();
+  TelegramSession? session;
+  TelegramPhotos? photos;
+  bool initializing = false, dirtyOrder = false;
   final input = TextEditingController(),
       composer = TextEditingController(),
       search = TextEditingController();
@@ -52,7 +53,7 @@ class _TelegramAccountState extends State<TelegramAccount>
   StreamSubscription<J>? subscription;
   String stage = '', error = '', connection = '';
   final activeStories = <int, J>{};
-  String? directory, key, qr;
+  String? qr;
   bool busy = false,
       loadingChats = false,
       loadingHistory = false,
@@ -119,6 +120,10 @@ class _TelegramAccountState extends State<TelegramAccount>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
+    if (s == AppLifecycleState.detached) {
+      client?.close();
+      return;
+    }
     if (s == AppLifecycleState.inactive) return;
     foreground = s == AppLifecycleState.resumed;
     if (ready) unawaited(networkPolicy());
@@ -209,14 +214,19 @@ class _TelegramAccountState extends State<TelegramAccount>
   Future<J> call(String t, [J args = const {}]) async {
     final c = client;
     if (c == null) throw StateError('Telegram не подключён');
-    return c.call(t, args);
+    final result = await c.call(t, args);
+    if (!mounted || !identical(client, c))
+      throw StateError('Stale Telegram response');
+    return result;
   }
 
   void report(Object e) {
     if (mounted)
-      setState(() => error = e is TelegramError
-          ? e.toString()
-          : 'Не удалось выполнить операцию Telegram. Проверьте соединение и повторите.');
+      setState(() => error = e is TelegramKeyError
+          ? 'Не удалось прочитать ключ Telegram. Существующая база сохранена. Разблокируйте устройство и повторите.'
+          : e is TelegramError
+              ? e.toString()
+              : 'Не удалось выполнить операцию Telegram. Проверьте соединение и повторите.');
   }
 
   Future<void> start() async {
@@ -226,38 +236,41 @@ class _TelegramAccountState extends State<TelegramAccount>
       error = '';
     });
     try {
-      final pending = _closing[widget.uid];
-      if (pending != null) await pending.timeout(const Duration(seconds: 30));
-      if (!mounted) return;
       final dir = await getApplicationSupportDirectory();
-      final scope = base64Url.encode(utf8.encode(widget.uid));
-      final path = Directory('${dir.path}/telegram/$scope');
-      await path.create(recursive: true);
-      final k = 'nexchat.telegram.db.v1.$scope';
-      var secret = await store.read(key: k);
-      if (secret == null) {
-        if (await path.list().isEmpty == false)
-          throw StateError('Telegram database key missing');
-        final rng = Random.secure();
-        secret = base64Encode(List<int>.generate(32, (_) => rng.nextInt(256)));
-        await store.write(key: k, value: secret);
-      }
       if (!mounted) return;
-      directory = path.path;
-      key = secret;
-      final c = TelegramNative.instance.open();
+      final lease = await TelegramSession.acquire(dir, widget.uid);
+      if (!mounted) {
+        lease.abandon();
+        return;
+      }
+      session = lease;
+      final c = lease.open();
       client = c;
-      subscription = c.updates.listen(update);
-      await call('setLogVerbosityLevel', {'new_verbosity_level': 0});
-      await call('getOption', {'name': 'version'});
+      photos = TelegramPhotos(c);
+      subscription = c.updates.listen((event) {
+        if (identical(client, c)) update(event);
+      });
+      await c.call('setLogVerbosityLevel', {'new_verbosity_level': 0});
+      // Reconcile the native state even when the initial update arrived
+      // while the previous engine was closing.
+      final state = await c.call('getAuthorizationState');
+      if (mounted && identical(client, c) && stage.isEmpty) {
+        update({
+          '@type': 'updateAuthorizationState',
+          'authorization_state': state
+        });
+      }
     } catch (e) {
       final c = client;
       if (c != null) {
         await subscription?.cancel();
         c.close();
-        _closing[widget.uid] = c.closed.future;
         client = null;
       }
+      photos?.dispose();
+      session?.abandon();
+      session = null;
+      stage = '';
       report(e);
     } finally {
       if (mounted) setState(() => starting = false);
@@ -292,6 +305,11 @@ class _TelegramAccountState extends State<TelegramAccount>
           setState(() {
             if (next == 'authorizationStateClosed') {
               client = null;
+              photos?.dispose();
+              photos = null;
+              session = null;
+              loadingChats = loadingHistory = busy = initializing = false;
+              connection = '';
               stage = '';
             }
             historyVersion++;
@@ -342,7 +360,7 @@ class _TelegramAccountState extends State<TelegramAccount>
                 .removeWhere((p) => kind(p['list']) == kind(position['list']));
             positions.add(position);
             chat['positions'] = positions;
-            sortChats();
+            dirtyOrder = true;
           });
         break;
       case 'updateNewChat':
@@ -350,7 +368,7 @@ class _TelegramAccountState extends State<TelegramAccount>
         if (chat != null && chat['id'] is int)
           setState(() {
             chats[chat['id'] as int] = chat;
-            sortChats();
+            dirtyOrder = true;
           });
         break;
       case 'updateUser':
@@ -382,6 +400,7 @@ class _TelegramAccountState extends State<TelegramAccount>
           });
         }
         break;
+      case 'updateChatPhoto':
       case 'updateChatReadOutbox':
       case 'updateChatHasProtectedContent':
       case 'updateChatTitle':
@@ -396,6 +415,8 @@ class _TelegramAccountState extends State<TelegramAccount>
             ]) {
               if (data.containsKey(k)) chat[k] = data[k];
             }
+            if (data['@type'] == 'updateChatPhoto')
+              chat['photo'] = data['photo'];
             if (data.containsKey('title')) chat['title'] = data['title'];
             if (data.containsKey('last_message'))
               chat['last_message'] = data['last_message'];
@@ -403,7 +424,7 @@ class _TelegramAccountState extends State<TelegramAccount>
               chat['unread_count'] = data['unread_count'];
             if (data.containsKey('positions')) {
               chat['positions'] = data['positions'];
-              sortChats();
+              dirtyOrder = true;
             }
           });
         break;
@@ -443,25 +464,22 @@ class _TelegramAccountState extends State<TelegramAccount>
   }
 
   Future<void> parameters() async {
+    final c = client;
+    if (initializing ||
+        session == null ||
+        c == null ||
+        stage != 'authorizationStateWaitTdlibParameters') return;
+    setState(() {
+      initializing = true;
+      error = '';
+    });
     try {
-      await call('setTdlibParameters', {
-        'use_test_dc': false,
-        'database_directory': directory,
-        'files_directory': '$directory/files',
-        'database_encryption_key': key,
-        'use_file_database': true,
-        'use_chat_info_database': true,
-        'use_message_database': true,
-        'use_secret_chats': false,
-        'api_id': TelegramAccount.apiId,
-        'api_hash': TelegramAccount.apiHash,
-        'system_language_code': 'ru',
-        'device_model': 'NEXCHAT Android',
-        'system_version': Platform.operatingSystemVersion,
-        'application_version': '2.0 experimental'
-      });
+      await c.call('setTdlibParameters',
+          session!.parameters(TelegramAccount.apiId, TelegramAccount.apiHash));
     } catch (e) {
-      report(e);
+      if (identical(c, client) && !c.closing) report(e);
+    } finally {
+      if (mounted && identical(c, client)) setState(() => initializing = false);
     }
   }
 
@@ -503,27 +521,18 @@ class _TelegramAccountState extends State<TelegramAccount>
     }
   }
 
-  BigInt chatOrder(int id) {
-    final p = (chats[id]?['positions'] as List? ?? [])
-        .map(obj)
-        .whereType<J>()
-        .where((v) => kind(v['list']) == listType);
-    return p.isEmpty
-        ? BigInt.zero
-        : BigInt.tryParse(p.first['order'].toString()) ?? BigInt.zero;
-  }
-
   void sortChats() {
-    final ids = chats.keys.where((id) => chatOrder(id) > BigInt.zero).toList()
-      ..sort((a, b) => chatOrder(b).compareTo(chatOrder(a)));
     order
       ..clear()
-      ..addAll(ids);
+      ..addAll(telegramOrder(chats, listType));
+    dirtyOrder = false;
   }
 
   Future<void> loadChats({bool more = false}) async {
     if (loadingChats || !ready || (more && exhaustedLists.contains(listType)))
       return;
+    final requested = listType;
+    final source = client;
     setState(() => loadingChats = true);
     try {
       final list = {'@type': listType};
@@ -533,10 +542,7 @@ class _TelegramAccountState extends State<TelegramAccount>
         if (e.code != 404) rethrow;
         exhaustedLists.add(list['@type']!);
       }
-      final data = await call('getChats', {
-        'chat_list': list,
-        'limit': more ? order.length + 50 : max(50, order.length)
-      });
+      final data = await call('getChats', {'chat_list': list, 'limit': 50});
       final ids = (data['chat_ids'] as List? ?? []).whereType<int>().toList();
       for (final id in ids) {
         if (!chats.containsKey(id)) {
@@ -551,7 +557,10 @@ class _TelegramAccountState extends State<TelegramAccount>
     } catch (e) {
       report(e);
     } finally {
-      if (mounted) setState(() => loadingChats = false);
+      if (mounted && identical(source, client)) {
+        setState(() => loadingChats = false);
+        if (ready && requested != listType) unawaited(loadChats());
+      }
     }
   }
 
@@ -1161,16 +1170,10 @@ class _TelegramAccountState extends State<TelegramAccount>
     composer.dispose();
     search.dispose();
     unawaited(subscription?.cancel() ?? Future<void>.value());
-    final c = client;
-    if (c != null) {
-      final done = c.closed.future;
-      final uid = widget.uid;
-      _closing[uid] = done;
-      unawaited(done.then((_) {
-        if (identical(_closing[uid], done)) _closing.remove(uid);
-      }));
-      c.close();
-    }
+    photos?.dispose();
+    session?.abandon();
+    client?.close();
+    client = null;
     super.dispose();
   }
 
@@ -1230,9 +1233,11 @@ class _TelegramAccountState extends State<TelegramAccount>
                     padding: const EdgeInsets.all(12),
                     child: QrImageView(data: qr!, size: 200)),
               ],
-              if (stage == 'authorizationStateWaitTdlibParameters')
+              if (initializing) const LinearProgressIndicator(),
+              if (stage == 'authorizationStateWaitTdlibParameters' &&
+                  error.isNotEmpty)
                 TextButton(
-                    onPressed: parameters,
+                    onPressed: initializing ? null : parameters,
                     child: const Text('Повторить инициализацию')),
               if (stage == 'authorizationStateWaitRegistration' ||
                   stage == 'authorizationStateWaitPremiumPurchase')
@@ -1399,6 +1404,7 @@ class _TelegramAccountState extends State<TelegramAccount>
   }
 
   Widget chatList() {
+    if (dirtyOrder) sortChats();
     final contacts = widget.contactsOnly, q = search.text.trim().toLowerCase();
     final ids = contacts
         ? contactIds
@@ -1468,16 +1474,75 @@ class _TelegramAccountState extends State<TelegramAccount>
                               loadingChats ? null : () => loadChats(more: true),
                           child: const Text('Загрузить ещё'));
                     final id = ids[i], c = chats[id];
+                    final name = contacts ? contactTitle(id) : title(id);
+                    final photo = contacts
+                        ? (users[id]?['profile_photo'])
+                        : (c?['photo']);
+                    final last = obj(c?['last_message']);
+                    final unread = c?['unread_count'] as int? ?? 0;
+                    final pinned = c != null &&
+                        telegramPosition(c, listType)?['is_pinned'] == true;
+                    final state = last == null
+                        ? null
+                        : telegramDelivery(last,
+                            c?['last_read_outbox_message_id'] as int? ?? 0);
                     return ListTile(
-                        title: Text(contacts ? contactTitle(id) : title(id)),
+                        key: ValueKey((contacts, id)),
+                        leading: TelegramAvatar(
+                            photos: photos,
+                            file: obj(photo?['small']),
+                            name: name,
+                            saved: !contacts && id == savedChatId),
+                        title: Text(name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w600)),
                         subtitle: contacts
                             ? null
-                            : Text(preview(obj(c?['last_message'])),
+                            : Text(preview(last),
                                 maxLines: 1, overflow: TextOverflow.ellipsis),
-                        trailing:
-                            !contacts && (c?['unread_count'] as int? ?? 0) > 0
-                                ? Text(c!['unread_count'].toString())
-                                : null,
+                        trailing: contacts
+                            ? null
+                            : Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                    Text(telegramTime(last?['date']),
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall),
+                                    Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (state != null)
+                                            Icon(
+                                                switch (state) {
+                                                  'Прочитано' => Icons.done_all,
+                                                  'Отправляется' =>
+                                                    Icons.schedule,
+                                                  'Ошибка отправки' =>
+                                                    Icons.error_outline,
+                                                  _ => Icons.done,
+                                                },
+                                                semanticLabel: state,
+                                                size: 16),
+                                          if (pinned)
+                                            const Icon(Icons.push_pin_rounded,
+                                                size: 15,
+                                                semanticLabel: 'Закреплено'),
+                                          if (unread > 0)
+                                            Badge.count(
+                                                count: unread,
+                                                backgroundColor:
+                                                    Theme.of(context)
+                                                        .colorScheme
+                                                        .primary,
+                                                textColor: Theme.of(context)
+                                                    .colorScheme
+                                                    .onPrimary),
+                                        ])
+                                  ]),
                         onTap: () => contacts ? openContact(id) : open(id));
                   }))),
       if (loadingChats) const LinearProgressIndicator()
@@ -1558,20 +1623,28 @@ class _TelegramAccountState extends State<TelegramAccount>
                                 margin: const EdgeInsets.all(6),
                                 padding: const EdgeInsets.all(12),
                                 decoration: BoxDecoration(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .secondaryContainer,
-                                    borderRadius: BorderRadius.circular(12)),
+                                    color: out
+                                        ? Theme.of(context)
+                                            .colorScheme
+                                            .primaryContainer
+                                        : Theme.of(context)
+                                            .colorScheme
+                                            .surfaceContainerHigh,
+                                    borderRadius: BorderRadius.circular(18)),
                                 child: Column(
                                     mainAxisSize: MainAxisSize.min,
                                     crossAxisAlignment: CrossAxisAlignment.end,
                                     children: [
                                       messageBody(m),
-                                      if (state != null)
-                                        Text(state,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .labelSmall)
+                                      Text(
+                                          [
+                                            telegramTime(m['date'],
+                                                clockOnly: true),
+                                            if (state != null) state
+                                          ].join(' · '),
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelSmall)
                                     ])))));
               })),
       if (loadingHistory) const LinearProgressIndicator(),
@@ -1622,11 +1695,17 @@ class _TelegramAccountState extends State<TelegramAccount>
       return const Center(
           child: Text(
               'Экспериментальный Telegram-клиент доступен только на Android.'));
-    return ready
-        ? selected == null
-            ? chatList()
-            : chatView()
-        : login();
+    return PopScope(
+        canPop: !widget.active || selected == null,
+        onPopInvokedWithResult: (popped, _) {
+          if (!popped && widget.active && selected != null)
+            unawaited(closeChat());
+        },
+        child: ready
+            ? selected == null
+                ? chatList()
+                : chatView()
+            : login());
   }
 }
 
