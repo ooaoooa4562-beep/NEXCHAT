@@ -93,7 +93,9 @@ class TelegramClient {
     _pending[n] = c;
     try {
       native.write(id, {'@type': type, ...args, '@extra': n});
-      final data = await c.future.timeout(const Duration(seconds: 40));
+      final media =
+          type == 'downloadFile' && (args['priority'] as int? ?? 0) > 1;
+      final data = await c.future.timeout(Duration(seconds: media ? 240 : 40));
       if (data['@type'] == 'error')
         throw TelegramError(data['code'] as int? ?? 0,
             data['message'] as String? ?? 'Telegram error');

@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'telegram_avatar.dart';
+import 'attachments.dart' show attachmentName;
 import 'telegram_native.dart';
 import 'nex_browser.dart';
 import 'nex_ai.dart';
@@ -59,6 +60,18 @@ class _TelegramAccountState extends State<TelegramAccount>
       loadingHistory = false,
       starting = false;
   int? selected;
+  int? downloading;
+  final downloadProgress = ValueNotifier<double?>(null);
+  void cancelTransfer() {
+    final id = downloading;
+    if (id == null) return;
+    downloading = null;
+    downloadProgress.value = null;
+    unawaited(
+        call('cancelDownloadFile', {'file_id': id, 'only_if_pending': false})
+            .then<void>((_) {}, onError: (Object _) {}));
+  }
+
   final chats = <int, J>{};
   final messages = <int, J>{};
   final List<int> order = [];
@@ -82,6 +95,7 @@ class _TelegramAccountState extends State<TelegramAccount>
   @override
   void didUpdateWidget(TelegramAccount old) {
     super.didUpdateWidget(old);
+    if (!widget.active && old.active) cancelTransfer();
     if ((old.route != widget.route || old.active != widget.active) && ready)
       unawaited(networkPolicy());
     if (old.contactsOnly != widget.contactsOnly) {
@@ -141,7 +155,7 @@ class _TelegramAccountState extends State<TelegramAccount>
           chats[saved['id']] = saved;
           contactIds
             ..clear()
-            ..addAll((contacts['user_ids'] as List).cast<int>());
+            ..addAll((contacts['user_ids'] as List? ?? []).whereType<int>());
         });
     } catch (e) {
       report(e);
@@ -343,6 +357,19 @@ class _TelegramAccountState extends State<TelegramAccount>
               _ => 'Соединение…'
             });
         break;
+      case 'updateFile':
+        final file = data['file'];
+        if (downloading != null && file?['id'] == downloading) {
+          final size = file['size'] as int? ?? 0;
+          final received = file['local']?['downloaded_size'] as int? ?? 0;
+          if (max(size, received) > 50 * 1024 * 1024) {
+            cancelTransfer();
+            report(const TelegramError(400, 'Файл больше 50 МБ.'));
+          } else if (size > 0) {
+            downloadProgress.value = (received / size).clamp(0.0, 1.0);
+          }
+        }
+        break;
       case 'updateChatActiveStories':
         final story = obj(data['active_stories']);
         if (story != null && story['chat_id'] is int)
@@ -400,6 +427,8 @@ class _TelegramAccountState extends State<TelegramAccount>
           });
         }
         break;
+      case 'updateChatDraftMessage':
+      case 'updateChatIsMarkedAsUnread':
       case 'updateChatPhoto':
       case 'updateChatReadOutbox':
       case 'updateChatHasProtectedContent':
@@ -411,6 +440,7 @@ class _TelegramAccountState extends State<TelegramAccount>
           setState(() {
             for (final k in [
               'last_read_outbox_message_id',
+              'is_marked_as_unread',
               'has_protected_content'
             ]) {
               if (data.containsKey(k)) chat[k] = data[k];
@@ -552,7 +582,7 @@ class _TelegramAccountState extends State<TelegramAccount>
       if (mounted)
         setState(() {
           sortChats();
-          if (order.isEmpty) order.addAll(ids);
+          if (requested == listType && order.isEmpty) order.addAll(ids);
         });
     } catch (e) {
       report(e);
@@ -703,6 +733,7 @@ class _TelegramAccountState extends State<TelegramAccount>
   }
 
   Future<void> closeChat() async {
+    cancelTransfer();
     final id = selected;
     historyVersion++;
     if (mounted)
@@ -738,7 +769,7 @@ class _TelegramAccountState extends State<TelegramAccount>
         if (!mounted || selected != id || version != historyVersion) return;
         setState(() {
           for (final row
-              in (cached['messages'] as List).map(obj).whereType<J>()) {
+              in (cached['messages'] as List? ?? []).map(obj).whereType<J>()) {
             if (!duringHistory.contains(row['id']))
               messages.putIfAbsent(row['id'], () => row);
           }
@@ -919,6 +950,8 @@ class _TelegramAccountState extends State<TelegramAccount>
       'messageDocument' =>
         obj(c['document'])?['file_name']?.toString() ?? 'Файл',
       'messageVoiceNote' => 'Голосовое сообщение',
+      'messageAudio' => obj(c['audio'])?['title']?.toString() ?? 'Аудио',
+      'messageVideoNote' => 'Видеосообщение',
       'messageSticker' => 'Стикер',
       'messageAnimation' => 'Анимация',
       _ => 'Сообщение Telegram (формат пока не поддерживается)'
@@ -972,6 +1005,8 @@ class _TelegramAccountState extends State<TelegramAccount>
         obj(obj(content?['video'])?['video']),
       'messageDocument' => obj(obj(content?['document'])?['document']),
       'messageVoiceNote' => obj(obj(content?['voice_note'])?['voice']),
+      'messageAudio' => obj(obj(content?['audio'])?['audio']),
+      'messageVideoNote' => obj(obj(content?['video_note'])?['video']),
       'messageAnimation' => obj(obj(content?['animation'])?['animation']),
       _ => null
     };
@@ -989,6 +1024,7 @@ class _TelegramAccountState extends State<TelegramAccount>
     final media = mediaFile(content);
     if (media == null || media['id'] is! int) return;
     final mediaType = kind(content);
+    final origin = selected;
     if (content['has_spoiler'] == true) {
       final show = await showDialog<bool>(
           context: context,
@@ -1009,9 +1045,11 @@ class _TelegramAccountState extends State<TelegramAccount>
       report(const TelegramError(400, 'Файл больше 50 МБ.'));
       return;
     }
-    if (!mounted || busy) return;
+    if (!mounted || busy || !widget.active || selected != origin) return;
     setState(() {
       busy = true;
+      downloading = media['id'];
+      downloadProgress.value = null;
       error = '';
     });
     try {
@@ -1022,36 +1060,55 @@ class _TelegramAccountState extends State<TelegramAccount>
         'limit': 0,
         'synchronous': true
       });
+      if (!mounted || downloading != media['id']) return;
       final local = obj(result['local']),
           path = local?['path']?.toString() ?? '';
       if (local?['is_downloading_completed'] != true ||
           path.isEmpty ||
           !await File(path).exists()) throw StateError('Incomplete file');
       if (!mounted) return;
-      if (mediaType == 'messageVoiceNote') {
+      if (!widget.active || selected != origin || downloading != media['id'])
+        return;
+      if (await File(path).length() > 50 * 1024 * 1024)
+        throw const TelegramError(400, 'Файл больше 50 МБ.');
+      if (!mounted ||
+          !widget.active ||
+          selected != origin ||
+          downloading != media['id']) return;
+      if (mediaType == 'messageVoiceNote' || mediaType == 'messageAudio') {
         await Navigator.push(
-            context, MaterialPageRoute(builder: (_) => _TelegramVoice(path)));
+            context,
+            MaterialPageRoute(
+                builder: (_) =>
+                    _TelegramVoice(path, music: mediaType == 'messageAudio')));
       } else if (mediaType == 'messageDocument') {
         final name = (obj(content['document'])?['file_name'] ?? 'document')
             .toString()
             .split(RegExp(r'[/\\]'))
             .last;
-        if (await File(path).length() > 50 * 1024 * 1024)
-          throw StateError('File too large');
-        await FilePicker.platform
-            .saveFile(fileName: name, bytes: await File(path).readAsBytes());
+        await FilePicker.platform.saveFile(
+            fileName: attachmentName(name),
+            bytes: await File(path).readAsBytes());
       } else {
         await Navigator.of(context).push(MaterialPageRoute(
             builder: (_) => _TelegramMedia(
                 title: title,
                 path: path,
-                video: ['messageVideo', 'storyContentVideo', 'messageAnimation']
-                    .contains(mediaType))));
+                video: [
+                  'messageVideo',
+                  'messageVideoNote',
+                  'storyContentVideo',
+                  'messageAnimation'
+                ].contains(mediaType))));
       }
     } catch (e) {
-      report(e);
+      if (downloading != null) report(e);
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted)
+        setState(() {
+          busy = false;
+          downloading = null;
+        });
     }
   }
 
@@ -1161,6 +1218,7 @@ class _TelegramAccountState extends State<TelegramAccount>
 
   @override
   void dispose() {
+    downloadProgress.dispose();
     directoryScroll.dispose();
     WidgetsBinding.instance.removeObserver(this);
     typingExpiry?.cancel();
@@ -1531,6 +1589,9 @@ class _TelegramAccountState extends State<TelegramAccount>
                                             const Icon(Icons.push_pin_rounded,
                                                 size: 15,
                                                 semanticLabel: 'Закреплено'),
+                                          if (unread == 0 &&
+                                              c?['is_marked_as_unread'] == true)
+                                            const Badge(),
                                           if (unread > 0)
                                             Badge.count(
                                                 count: unread,
@@ -1647,6 +1708,17 @@ class _TelegramAccountState extends State<TelegramAccount>
                                               .labelSmall)
                                     ])))));
               })),
+      if (downloading != null)
+        Row(children: [
+          Expanded(
+              child: ValueListenableBuilder<double?>(
+                  valueListenable: downloadProgress,
+                  builder: (_, p, __) => LinearProgressIndicator(value: p))),
+          IconButton(
+              tooltip: 'Отменить загрузку',
+              icon: const Icon(Icons.close),
+              onPressed: cancelTransfer)
+        ]),
       if (loadingHistory) const LinearProgressIndicator(),
       SafeArea(
           top: false,
@@ -1755,14 +1827,20 @@ class _TelegramMediaState extends State<_TelegramMedia> {
                 : !widget.video
                     ? InteractiveViewer(
                         child: Image.file(File(widget.path),
+                            cacheWidth: min(
+                                1920,
+                                (MediaQuery.sizeOf(context).width *
+                                        MediaQuery.devicePixelRatioOf(context))
+                                    .ceil()),
                             errorBuilder: (_, __, ___) =>
                                 const Text('Не удалось открыть фото')))
                     : c == null || !c.value.isInitialized
                         ? const CircularProgressIndicator()
                         : Column(mainAxisSize: MainAxisSize.min, children: [
-                            AspectRatio(
-                                aspectRatio: c.value.aspectRatio,
-                                child: VideoPlayer(c)),
+                            Flexible(
+                                child: AspectRatio(
+                                    aspectRatio: c.value.aspectRatio,
+                                    child: VideoPlayer(c))),
                             VideoProgressIndicator(c, allowScrubbing: true),
                             IconButton(
                                 onPressed: () async {
@@ -1793,7 +1871,8 @@ String? telegramDelivery(J message, int readThrough) {
 
 class _TelegramVoice extends StatefulWidget {
   final String path;
-  const _TelegramVoice(this.path);
+  final bool music;
+  const _TelegramVoice(this.path, {this.music = false});
   @override
   State<_TelegramVoice> createState() => _TelegramVoiceState();
 }
@@ -1808,7 +1887,8 @@ class _TelegramVoiceState extends State<_TelegramVoice> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-      appBar: AppBar(title: const Text('Голосовое сообщение')),
+      appBar:
+          AppBar(title: Text(widget.music ? 'Аудио' : 'Голосовое сообщение')),
       body: Center(
           child: StreamBuilder<PlayerState>(
               stream: player.onPlayerStateChanged,
