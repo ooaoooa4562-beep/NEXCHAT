@@ -15,7 +15,7 @@ apk=build/app/outputs/flutter-apk/app-release.apk
   --out "$work/signed.apk" "$apk"
 unset NEXCHAT_STORE_PASSWORD NEXCHAT_KEY_PASSWORD
 expected=$(printf '%s' "$NEXCHAT_CERT_SHA256" | tr -d ': ' | tr '[:upper:]' '[:lower:]')
-actual=$("$signer" verify --print-certs "$work/signed.apk" | awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+actual=$("$signer" verify --print-certs "$work/signed.apk" | awk '/^(Signer #[0-9]+|V[0-9]+ Signer):? certificate SHA-256 digest:/ {print tolower($NF)}' | sort -u)
 [[ "$expected" =~ ^[0-9a-f]{64}$ && "$actual" == "$expected" ]] || { echo 'Unexpected signing certificate'; exit 1; }
 mv "$work/signed.apk" "$apk"
 python3 tool/verify_apk.py "$apk"
