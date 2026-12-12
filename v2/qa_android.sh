@@ -19,20 +19,22 @@ if [[ "$found" != 1 ]]; then echo 'APK login screen missing'; exit 1; fi
 echo 'Exact downloaded APK installed and login screen verified' | tee qa-report/smoke.txt
 adb shell dumpsys meminfo com.nexchat.nexchat >qa-report/login-meminfo.txt
 adb shell am force-stop com.nexchat.nexchat
+adb install -r "$apk" | tee qa-report/update.txt
 # The isolated QA build uses the runner's debug signing key, which differs
 # from the downloaded artifact. Remove only the disposable emulator install.
 adb uninstall com.nexchat.nexchat | tee qa-report/isolated-reinstall.txt
-# Grant the virtual microphone only to the disposable QA install once Flutter
+# Grant the virtual microphone only to the disposable QA install whenever Flutter
 # installs it. Android's production runtime permission dialog stays enabled.
 (
   for attempt in $(seq 1 300); do
     if adb shell pm path com.nexchat.nexchat | grep -q package:; then
-      adb shell pm grant com.nexchat.nexchat android.permission.RECORD_AUDIO && exit 0
+      adb shell pm grant com.nexchat.nexchat android.permission.RECORD_AUDIO || true
     fi
     sleep 2
   done
-  exit 1
 ) >qa-report/microphone-permission.txt 2>&1 &
+grant_pid=$!
+trap 'kill "$grant_pid" 2>/dev/null || true' EXIT
 # Independent speed/typing/delivery suite, before media tests.
 set +e
 flutter test integration_test/chat_performance_test.dart -d emulator-5554 \

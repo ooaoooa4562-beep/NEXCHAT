@@ -33,7 +33,8 @@ void main(){
    while(DateTime.now().isBefore(deadline)){
     await tester.pump(const Duration(milliseconds:150));
     if(finder.evaluate().isNotEmpty)return;
-    final captureError=find.textContaining('Не удалось отправить запись.');
+    final captureError=find.byWidgetPredicate((w)=>w is Text&&
+      ['Не удалось отправить запись.', 'Не удалось начать запись.', 'Запись прервана'].any((v)=>w.data?.startsWith(v)??false));
     if(captureError.evaluate().isNotEmpty)fail(tester.widget<Text>(captureError.first).data!);
     await tester.runAsync(()=>Future<void>.delayed(const Duration(milliseconds:120)));
    }
@@ -141,7 +142,7 @@ void main(){
   await documentRoundtrip(send:true);
   await tap(find.byTooltip('Прикрепить файл'));
   await tap(find.text('Голосовое сообщение'));
-  await tap(find.text('Начать запись'));
+  await tap(find.text('Начать запись').hitTestable());
   await waitFor(find.text('Остановить'));
   await tester.runAsync(()=>Future<void>.delayed(const Duration(seconds:2)));
   await tap(find.text('Остановить'));

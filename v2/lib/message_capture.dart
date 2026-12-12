@@ -80,10 +80,13 @@ class _MessageCaptureState extends State<MessageCapture> with WidgetsBindingObse
    setState(()=>recording=true);
    timer=Timer.periodic(const Duration(milliseconds:250),(_){
     if(!mounted)return;
-    setState(()=>seconds=stopwatch.elapsed.inSeconds);
+    if(seconds!=stopwatch.elapsed.inSeconds)setState(()=>seconds=stopwatch.elapsed.inSeconds);
     if(seconds>=limit&&!busy)unawaited(finish());
    });
-  }catch(_){if(mounted)setState(()=>error='Не удалось начать запись. Проверьте разрешения.');}
+  }catch(e){
+    await discard();
+    if(mounted)setState(()=>error='Не удалось начать запись. Проверьте разрешения. (${e is PlatformException?e.code:e.runtimeType})');
+   }
   finally{if(mounted)setState(()=>busy=false);}
  }
  Future<void> finish()async{

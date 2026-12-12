@@ -14,12 +14,19 @@ class DeviceAccessException implements Exception {
 class MultiE2ee {
  final NexE2ee core;
  final String base,token;
- MultiE2ee(this.core,this.base,this.token);
+ MultiE2ee(this.core,this.base,this.token,{http.Client Function()? transport}):_factory=transport??http.Client.new;
  static const storage=SecureStore();
  final _random=Random.secure();
  final _ed=Ed25519();
- final http.Client _transport=http.Client();
- void closeTransport()=>_transport.close();
+ final http.Client Function() _factory;
+ late final http.Client _transport=_factory();
+ final _fallback=<http.Client>{};
+ bool _closed=false;
+ void closeTransport(){
+   _closed=true;
+   _transport.close();
+   for(final client in _fallback){client.close();}
+ }
  Future<SimpleKeyPair>? _signing;
  Map<String,dynamic>? device;
  String get uid=>core.userId;
@@ -38,7 +45,24 @@ class MultiE2ee {
   final uri=Uri.parse('$base$path');
   if(uri.scheme!='https')throw StateError('HTTPS required');
   final h={'Authorization':'Bearer $token','Content-Type':'application/json'};
-  final r=await (method=='PUT'?_transport.put(uri,headers:h,body:jsonEncode(body)):method=='POST'?_transport.post(uri,headers:h,body:jsonEncode(body)):_transport.get(uri,headers:h)).timeout(const Duration(seconds:30));
+  if(_closed)throw StateError('Transport closed');
+  Future<http.Response> request(http.Client client)async{
+    final req=http.Request(method,uri)..followRedirects=false..headers.addAll(h);
+    if(body!=null)req.body=jsonEncode(body);
+    return http.Response.fromStream(await client.send(req));
+  }
+  http.Response r;
+  try{
+    r=await request(_transport).timeout(const Duration(seconds:30));
+  }on http.ClientException{
+    // A stale pooled socket can die before headers. Never replay device mutations.
+    if(method!='GET'||_closed)rethrow;
+    final fresh=_factory();
+    _fallback.add(fresh);
+    try{r=await request(fresh).timeout(const Duration(seconds:30));}
+    finally{_fallback.remove(fresh);fresh.close();}
+  }
+  if(_closed)throw StateError('Transport closed');
   if(r.statusCode!=200)throw DeviceAccessException(r.statusCode);
   return jsonDecode(r.body);
  }
@@ -66,7 +90,10 @@ class MultiE2ee {
   final proof=await sign(['NEXCHAT/device/action/v2',await hashText(token),action,actor['id'],target['id'],target['encryption_key'],target['signing_key']]);
   await api('/e2ee/devices/${target['id']}/$action',method:'POST',body:{'signature':proof});
  }
- Future<List<Map<String,dynamic>>> roster(String chat) async{
+ final _inFlight=<String,Future<List<Map<String,dynamic>>>>{};
+ Future<List<Map<String,dynamic>>> roster(String chat)=>_inFlight.putIfAbsent(chat,
+   ()=>_fetchRoster(chat).whenComplete((){_inFlight.remove(chat);}));
+ Future<List<Map<String,dynamic>>> _fetchRoster(String chat) async{
   final rows=(await api('/chats/$chat/devices') as List).map((v)=>Map<String,dynamic>.from(v as Map)).toList();
   final owners=rows.map((d)=>d['user_id']).toSet();
   final saved=rows.isNotEmpty&&rows.every((d)=>d['chat_saved']==true);

@@ -40,8 +40,13 @@ void main(){
     await b.trust('secret',rows);
     expect(await b.establish('secret',rows,secret:true),true);
     final expanded=[...rows,await entry(await makeDevice('a','a2'))];
-    expect(await b.establish('regular',expanded,secret:false),false);
-    await b.trust('regular',expanded);
+    expect(await b.establish('regular',expanded,secret:false),true);
+    expect(await b.trusted('regular',expanded),true);
+    expect(await b.establish('secret',expanded,secret:true),false);
+    expect(await b.trusted('secret',rows),true);
+    final outsider=await entry(await makeDevice('eve','e1'));
+    expect(await b.establish('regular',[...expanded,outsider],secret:false),false);
+    expect(await b.trusted('regular',expanded),true);
     expect(await b.decrypt(old,'regular','a',expanded),'Старая история');
   });
   test('Legacy ciphertext reopens with the previously compared peer key',()async{
