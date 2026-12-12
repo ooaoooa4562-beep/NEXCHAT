@@ -47,7 +47,6 @@ Status: **code** means implementation was committed, not necessarily verified on
 | 41 | Sticker generation | planned | Image tool, sticker format, rights and moderation |
 | 42 | Semantic search | planned | Local embeddings and encrypted local index |
 | 43 | NEX Studio | partial | Custom HEX colors and outgoing gradient persisted locally; validated color-theme JSON import/export added; no wallpaper export |
-| 44 | NEX Games | partial | Playable local two-player tic-tac-toe launched from chat; multiplayer missing |
 | 45 | NEX Bots | planned | Scoped bot tokens, webhook verification and opt-in bot conversations |
 | 46 | NEX Business | partial | Existing foreground Premium auto-reply; business profile/schedule missing |
 | 47 | NEX Live | partial | Experimental camera snapshots over network, no audio or smooth video; full streaming infrastructure missing |

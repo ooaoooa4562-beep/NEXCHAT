@@ -62,30 +62,6 @@ class _NexStudioState extends State<NexStudio>{
  }
 }
 
-class NexGames extends StatefulWidget{
- const NexGames({super.key});
- @override State<NexGames> createState()=>_NexGamesState();
-}
-class _NexGamesState extends State<NexGames>{
- final board=List<String>.filled(9,'');
- String turn='X';
- static const wins=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
- String? get winner{
-  for(final w in wins){if(board[w.first].isNotEmpty&&w.every((i)=>board[i]==board[w.first]))return board[w.first];}
-  return board.every((x)=>x.isNotEmpty)?'draw':null;
- }
- void move(int i){if(board[i].isNotEmpty||winner!=null)return;setState((){board[i]=turn;turn=turn=='X'?'O':'X';});}
- @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('NEX Games')),body:Center(child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:380),child:Padding(padding:const EdgeInsets.all(20),child:Column(mainAxisSize:MainAxisSize.min,children:[
- const Text('Крестики-нолики · два игрока на одном устройстве'),
- const SizedBox(height:12),
- Text(winner=='draw'?'Ничья':winner!=null?'Победитель: $winner':'Ход: $turn',style:Theme.of(context).textTheme.headlineSmall),
- const SizedBox(height:12),
- GridView.count(crossAxisCount:3,shrinkWrap:true,physics:const NeverScrollableScrollPhysics(),crossAxisSpacing:8,mainAxisSpacing:8,children:[for(var i=0;i<9;i++)FilledButton.tonal(onPressed:board[i].isEmpty&&winner==null?()=>move(i):null,child:Text(board[i],style:const TextStyle(fontSize:36)))]),
- const SizedBox(height:16),
- FilledButton(onPressed:()=>setState((){board.fillRange(0,9,'');turn='X';}),child:const Text('Новая игра'))
- ])))));
-}
-
 class SecurityCenter extends StatefulWidget{
  final ProfileApi api;
  final String uid;

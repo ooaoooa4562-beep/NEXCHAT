@@ -17,7 +17,6 @@ import 'message_capture.dart';
 import 'premium.dart';
 import 'play_billing.dart';
 import 'stories.dart';
-import 'nex_extras.dart';
 import 'nex_ai.dart';
 import 'nex_ai_chat.dart';
 import 'nex_dictation.dart';
@@ -924,7 +923,6 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
          onSelected:(value){
            switch(value){
              case 'appearance': widget.prefs.openAppearance(context,chatId); break;
-             case 'games': Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())); break;
              case 'search': openHistory(HistoryView.search); break;
              case 'saved': openHistory(HistoryView.saved); break;
              case 'pinned': openHistory(HistoryView.pinned); break;
@@ -932,7 +930,6 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
          },
          itemBuilder:(_)=>[
            const PopupMenuItem(value:'appearance',child:Text('Оформление этого чата')),
-           const PopupMenuItem(value:'games',child:Text('NEX Games · локальная игра')),
            if(verifiedRoster!=null)...const [
              PopupMenuItem(value:'search',child:Text('Поиск в переписке')),
              PopupMenuItem(value:'saved',child:Text('Избранные сообщения')),
@@ -942,7 +939,6 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
        )
      else ...[
        IconButton(tooltip:'Оформление этого чата',onPressed:()=>widget.prefs.openAppearance(context,chatId),icon:const Icon(Icons.palette_outlined)),
-       IconButton(tooltip:'NEX Games · локальная игра',onPressed:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>const NexGames())),icon:const Icon(Icons.sports_esports)),
        if(verifiedRoster!=null)PopupMenuButton<HistoryView>(onSelected:openHistory,itemBuilder:(_)=>const [
          PopupMenuItem(value:HistoryView.search,child:Text('Поиск в переписке')),
          PopupMenuItem(value:HistoryView.saved,child:Text('Избранные сообщения')),
