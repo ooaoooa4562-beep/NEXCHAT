@@ -11,6 +11,7 @@ class ConnectionManager {
   final _subscriptions = <int, ChatSubscription>{};
   WebSocket? _socket;
   int _next = 0, _epoch = 0;
+  Timer? _idle;
   bool _opening = false, _disposed = false, _suspended = false;
 
   final monitor = NetworkMonitor();
@@ -42,9 +43,10 @@ class ConnectionManager {
   }
 
   ChatSubscription subscribe(
-      String chat, void Function(String) onFrame, void Function() onLost,
+      String chat, void Function(Map<String,dynamic>) onFrame, void Function() onLost,
       {String? resumeKeys, Map<String, String> versions = const {}, void Function(bool)? onTyping}) {
     if (_disposed) throw StateError('Connection manager closed');
+    _idle?.cancel();
     final sub = ChatSubscription._(this, ++_next, chat, onFrame, onLost,
         resumeKeys, Map<String, String>.of(versions), onTyping);
     _subscriptions[sub.id] = sub;
@@ -149,7 +151,7 @@ class ConnectionManager {
                 ..start();
               _send({'op': 'ping'});
             }
-            sub.onFrame(event);
+            sub.onFrame(frame);
             monitor.update();
           } else {
             throw const FormatException('Invalid subscription frame');
@@ -182,12 +184,18 @@ class ConnectionManager {
   void _unsubscribe(ChatSubscription sub) {
     if (_subscriptions.remove(sub.id) == sub) {
       _send({'op': 'unsubscribe', 'id': sub.id});
-      if (saver && _subscriptions.isEmpty) _lost(_epoch);
+      if (_subscriptions.isEmpty) {
+        final epoch=_epoch;
+        if(saver){_lost(epoch);}else{
+          _idle=Timer(const Duration(seconds:45),(){if(_subscriptions.isEmpty)_lost(epoch);});
+        }
+      }
     }
   }
 
   void _lost(int epoch) {
     if (epoch != _epoch) return;
+    _idle?.cancel();
     _epoch++;
     _opening = false;
     _typingSupported = false;
@@ -233,7 +241,7 @@ class ChatSubscription {
   final ConnectionManager _manager;
   final int id;
   final String chat;
-  final void Function(String) onFrame;
+  final void Function(Map<String,dynamic>) onFrame;
   final void Function() onLost;
   bool _closed = false;
 

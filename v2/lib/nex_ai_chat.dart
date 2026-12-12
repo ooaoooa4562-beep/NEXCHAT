@@ -115,7 +115,7 @@ class _NexAiChatState extends State<NexAiChat> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return SafeArea(top: false, child: Column(children: [
-      Padding(padding: const EdgeInsets.fromLTRB(12, 6, 6, 4), child: Row(children: [
+      Padding(padding: const EdgeInsets.fromLTRB(18, 6, 10, 8), child: Row(children: [
         Expanded(child: DropdownButton<String>(
           value: model, isExpanded: true,
           items: [for (final e in nexChatModels.entries)
@@ -139,8 +139,8 @@ class _NexAiChatState extends State<NexAiChat> {
               margin: const EdgeInsets.only(bottom: 10),
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: item['role'] == 'user' ? colors.primaryContainer : colors.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(18),
+                color: item['role'] == 'user' ? colors.primaryContainer : colors.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(20),
               ),
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(item['role'] == 'user' ? 'Вы' : nexChatModels[model]!, style: const TextStyle(fontWeight: FontWeight.bold)),
@@ -151,7 +151,7 @@ class _NexAiChatState extends State<NexAiChat> {
               ]),
             )),
         if (turns.isEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 24), child: Column(children: [
-          Icon(Icons.auto_awesome, size: 42, color: colors.primary),
+          CircleAvatar(radius:32,backgroundColor:colors.primaryContainer,child:Icon(Icons.auto_awesome_rounded,size:30,color:colors.onPrimaryContainer)),
           const SizedBox(height: 12),
           Text('Чем помочь?', style: Theme.of(context).textTheme.titleLarge),
           const SizedBox(height: 8),
@@ -164,7 +164,7 @@ class _NexAiChatState extends State<NexAiChat> {
       if (error != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text(error!, style: TextStyle(color: colors.error))),
       Padding(padding: const EdgeInsets.fromLTRB(12, 4, 8, 8), child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
         Expanded(child: TextField(controller: input, enabled: configured && !busy, minLines: 1, maxLines: 3,
-          maxLength: 4000, decoration: const InputDecoration(hintText: 'Спросить NEX AI', counterText: '', border: OutlineInputBorder()))),
+          maxLength: 4000, decoration: const InputDecoration(hintText: 'Спросить NEX AI', counterText: ''))),
         const SizedBox(width: 6),
         IconButton.filled(tooltip: 'Отправить запрос', onPressed: configured && !busy ? send : null, icon: const Icon(Icons.send)),
       ])),

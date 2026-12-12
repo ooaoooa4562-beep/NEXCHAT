@@ -145,7 +145,7 @@ class _StoryStripState extends State<StoryStrip> with WidgetsBindingObserver{
   for(final s in stories){final expiry=DateTime.tryParse(s['expires_at'].toString());if(widget.mode=='active'&&(expiry==null||!expiry.isAfter(DateTime.now())))continue;grouped.putIfAbsent(s['user_id'].toString(),()=>[]).add(s);}
   return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
    if(error!=null)TextButton(onPressed:load,child:Text(error!)),
-   SizedBox(height:104,child:ListView(scrollDirection:Axis.horizontal,padding:const EdgeInsets.all(8),children:[
+   SizedBox(height:96+MediaQuery.textScalerOf(context).scale(12),child:ListView(scrollDirection:Axis.horizontal,padding:const EdgeInsets.all(8),children:[
     if(widget.composer)tile('Моя история',Icons.add,true,compose),
     if(widget.composer&&widget.owner==null)tile('Эфиры',Icons.sensors,true,()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>NexLive(api:widget.api.api)))),
     for(final g in grouped.values)tile(g.first['own']==true?'Мои истории':'@'+g.first['username'].toString(),Icons.person,g.any((s)=>s['seen']!=true),()=>view(g)),
@@ -154,7 +154,11 @@ class _StoryStripState extends State<StoryStrip> with WidgetsBindingObserver{
   ]);
  }
  Widget tile(String title,IconData icon,bool fresh,VoidCallback action)=>InkWell(onTap:action,child:SizedBox(width:84,child:Column(children:[
-  Container(padding:const EdgeInsets.all(3),decoration:BoxDecoration(shape:BoxShape.circle,border:Border.all(color:fresh?Theme.of(context).colorScheme.primary:Colors.grey,width:2)),child:CircleAvatar(radius:26,child:Icon(icon))),
+  Container(padding:const EdgeInsets.all(2),decoration:BoxDecoration(shape:BoxShape.circle,
+    gradient:fresh?const LinearGradient(colors:[Color(0xff00ba9d),Color(0xff3974ce)]):null,
+    color:fresh?null:Theme.of(context).colorScheme.outlineVariant),
+    child:CircleAvatar(radius:28,backgroundColor:Theme.of(context).colorScheme.surface,child:CircleAvatar(radius:25,
+      child:icon==Icons.person&&title.length>1?Text(title.characters.skip(1).first.toUpperCase()):Icon(icon)))),
   const SizedBox(height:5),Text(title,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12))
  ])));
 }

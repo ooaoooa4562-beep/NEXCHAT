@@ -1,4 +1,4 @@
-import 'dart:convert';
+import 'nex_style.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -117,7 +117,7 @@ class _ContactProfileState extends State<ContactProfile>{
   return Scaffold(appBar:AppBar(actions:[if(p!=null)PopupMenuButton<String>(onSelected:action,itemBuilder:(_)=>[
    menu('timer',Icons.timer_outlined,'Автоудаление'),menu('share',Icons.share_outlined,'Поделиться контактом'),menu('block',Icons.block,p['blocked']==true?'Разблокировать':'Заблокировать'),menu('alias',Icons.edit_outlined,'Изменить контакт'),menu('remove',Icons.delete_outline,'Удалить сохранённое имя'),menu('gift',Icons.card_giftcard,'Отправить подарок',enabled:false),menu('verify',Icons.lock_outline,'Проверить секретный чат',enabled:widget.verify!=null),menu('copy',Icons.content_copy,p['hide_copy']==true?'Разрешить копирование в профиле':'Скрыть копирование в профиле'),menu('qr',Icons.qr_code,'QR-код контакта'),menu('shortcut',Icons.add_to_home_screen,'Создать ярлык',enabled:false),menu('report',Icons.report_gmailerrorred,'Пожаловаться',danger:true)
   ])]),body:p==null?Center(child:busy?const CircularProgressIndicator():TextButton(onPressed:reload,child:Text(error??'Повторить'))):RefreshIndicator(onRefresh:reload,child:ListView(padding:const EdgeInsets.all(16),children:[
-   Center(child:CircleAvatar(radius:58,backgroundImage:p['avatar']==null?null:MemoryImage(base64Decode(p['avatar'] as String)),child:p['avatar']==null?const Icon(Icons.person,size:64):null)),
+   Center(child:NexAvatar(name,photo:p['avatar'],radius:52)),
    const SizedBox(height:20),Text([name,p['emoji_status']??''].where((x)=>x.toString().isNotEmpty).join(' '),textAlign:TextAlign.center,style:theme.textTheme.headlineSmall?.copyWith(fontWeight:FontWeight.bold),maxLines:2,overflow:TextOverflow.ellipsis),
    Text(p['blocked']==true?'Контакт заблокирован':'@'+p['username'].toString(),textAlign:TextAlign.center,style:theme.textTheme.bodySmall),
    const SizedBox(height:24),

@@ -1,3 +1,4 @@
+import 'nex_style.dart';
 import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 import 'package:http/http.dart' as http;
@@ -102,7 +103,7 @@ class _AccountSettingsState extends State<AccountSettings> {
   }
   Future<void> openDebug() async {if(busy)return;await Navigator.push(context,MaterialPageRoute(builder:(_)=>DebugMenu(prefs:widget.prefs,base:widget.base,reloadChats:widget.reloadChats,clearChats:widget.clearChats,addContact:widget.addContact)));if(mounted)setState((){});}
   @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Настройки NEXCHAT'),actions:[DoneAction(blue:!widget.prefs.experimental||widget.prefs.doneBlue,circle:!widget.prefs.experimental||widget.prefs.doneCircle,dirty:dirty,onPressed:busy?null:save)]),body:ListView(padding:const EdgeInsets.all(20),children:[
-    Center(child:CircleAvatar(radius:48,backgroundImage:avatar==null?null:MemoryImage(base64Decode(avatar!)),child:avatar==null?const Icon(Icons.person,size:48):null)),
+    Center(child:NexAvatar(profile['username']??'',photo:avatar,radius:44)),
     Center(child:Padding(padding:const EdgeInsets.symmetric(vertical:8),child:Text('@${profile['username']??''}',style:Theme.of(context).textTheme.titleLarge))),
     ExpansionTile(leading:const Icon(Icons.edit_outlined),title:const Text('Редактировать профиль'),children:[
     Center(child:TextButton(onPressed:busy?null:pick,child:const Text('Выбрать фотографию'))),
@@ -118,11 +119,12 @@ class _AccountSettingsState extends State<AccountSettings> {
     SwitchListTile(secondary:const Icon(Icons.battery_saver),title:const Text('Энергосбережение'),value:widget.prefs.saver,onChanged:(value){setState(()=>widget.prefs.saver=value);widget.prefs.save();}),
     if(widget.openDevices!=null)ListTile(leading:const Icon(Icons.devices),title:const Text('Устройства и сеансы'),onTap:widget.openDevices),
     if(widget.allowLogout)ListTile(leading:const Icon(Icons.logout),title:const Text('Выйти из аккаунта'),onTap:busy?null:()=>Navigator.pop(context,{'logout':true})),
-    const Divider(height:24),
+    const SectionTitle('Чаты и конфиденциальность'),
     ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('Настройки чатов'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ChatPreferencesScreen(prefs:widget.prefs,toggleTheme:widget.toggleTheme)))),
     ListTile(leading:const Icon(Icons.folder_outlined),title:const Text('Папки с чатами'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>FolderSettings(prefs:widget.prefs,chats:widget.chats)))),
     ListTile(leading:const Icon(Icons.shield_outlined),title:const Text('Приватность, чёрный список и устройства'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>PrivacySettings(base:widget.base,token:widget.token,prefs:widget.prefs)))),
     ListTile(leading:const Icon(Icons.network_check),title:const Text('Network Monitor'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>NetworkPanel(widget.monitor)))),
+    const SectionTitle('Профиль и публикации'),
     ListTile(leading:const Icon(Icons.badge_outlined),title:const Text('NEX ID и эмодзи-статус'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>ProfileExtras(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.people_outline),title:const Text('Близкие друзья'),onTap:()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>CloseFriendsScreen(api:ProfileApi(widget.base,widget.token))))),
     ListTile(leading:const Icon(Icons.palette_outlined),title:const Text('NEX Studio'),subtitle:const Text('Темы, отдельное оформление чатов и интерфейса'),onTap:()=>widget.prefs.openAppearance(context)),
