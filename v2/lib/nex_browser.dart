@@ -23,10 +23,10 @@ class NexLink {
   final Uri uri;
   const NexLink(this.start,this.end,this.uri);
 }
+final _webPattern=RegExp(r'''(?:https?://|www\.)[^\s<>"']+''',caseSensitive:false);
 List<NexLink> nexLinks(String text){
   final result=<NexLink>[];
-  final pattern=RegExp(r'''(?:https?://|www\.)[^\s<>"']+''',caseSensitive:false);
-  for(final m in pattern.allMatches(text)){
+  for(final m in _webPattern.allMatches(text)){
     var value=m.group(0)!;
     while(value.isNotEmpty&&RegExp(r'[.,!?;:\u3002]$').hasMatch(value)){value=value.substring(0,value.length-1);}
     for(final pair in const [['(',')'],['[',']'],['{','}']]){

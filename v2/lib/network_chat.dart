@@ -456,7 +456,14 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  String get chatId=>widget.chat['id'].toString();
  String get path=>'/chats/$chatId';
  Map<String,String> get headers=>{'Authorization':'Bearer ${widget.token}','Content-Type':'application/json'};
- void appearanceChanged(){if(mounted&&!disposed)setState((){});}
+ // Server rows are replaced, never mutated, on a delta. Weak keys allow
+ // evicted or hidden rows to disappear without retaining their callbacks.
+ Expando<Widget> _rendered=Expando<Widget>();
+ @override void didChangeDependencies(){
+   super.didChangeDependencies();
+   _rendered=Expando<Widget>();
+ }
+ void appearanceChanged(){if(mounted&&!disposed)setState(()=>_rendered=Expando<Widget>());}
  @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);ChatTiming.painted('chat_frame',widget.opened);widget.prefs.addListener(appearanceChanged);draft=ChatDraft(widget.uid,chatId);cache=secret?ChatCache(widget.uid,chatId):widget.outbox.historyCache(chatId);scroll.addListener(scrollChanged);
  widget.outbox.addListener(observeQueue);
  receipts=widget.outbox.acknowledgements.stream.listen((row){if(disposed||row['chat']!=chatId)return;
@@ -910,16 +917,22 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
   final radius=Radius.circular(look.radius??prefs.radius);
   final tip=Radius.circular(radius.x*.3);
   final time=DateTime.tryParse(m['created_at']?.toString()??'')?.toLocal();
+  final timeLabel=look.timestamps&&time!=null?Text(MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time),alwaysUse24HourFormat:true),style:TextStyle(color:textColor.withValues(alpha:.8),fontSize:11)):null;
+  final style=TextStyle(color:textColor,fontSize:look.fontSize??prefs.size,fontFamily:look.family,fontWeight:prefs.bold?FontWeight.bold:FontWeight.normal);
   final label=m['file']==null?m['body'].toString():isRecordedVoice((m['file'] as PrivateAttachment).name)?'🎙 Голосовое сообщение · Воспроизвести':isRecordedVideo((m['file'] as PrivateAttachment).name)?'🎥 Видеосообщение · Открыть':'📎 ${m["body"]} · Скачать';
   return GestureDetector(onTap:m['file']!=null?()=>download(m):null,onLongPress:m['local']==true?null:()=>messageMenu(m),onSecondaryTap:m['local']==true?null:()=>messageMenu(m),child:Align(alignment:own?Alignment.centerRight:Alignment.centerLeft,child:Container(constraints:const BoxConstraints(maxWidth:420),margin:EdgeInsets.all(look.spacing),padding:EdgeInsets.all(prefs.compact?8:12),decoration:BoxDecoration(color:defaultIncoming?Theme.of(context).colorScheme.surface:look.bubble(own,prefs.accent),gradient:own?look.gradient(prefs.accent,prefs.bubbleGradient):null,borderRadius:BorderRadius.only(topLeft:radius,topRight:radius,bottomLeft:own?radius:tip,bottomRight:own?tip:radius)),child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.end,children:[
-    NexLinkText(label,account:widget.uid,style:TextStyle(color:textColor,fontSize:look.fontSize??prefs.size,fontFamily:look.family,fontWeight:prefs.bold?FontWeight.bold:FontWeight.normal)),
+    if(label.contains('.')||label.contains('://'))
+      NexLinkText(label,account:widget.uid,style:style)
+    else Text(label,style:style),
     if(m['legacy']==true)Text('Архив E2EE v1',style:TextStyle(color:textColor,fontSize:11)),
 
     if(m['error']!=null)TextButton(onPressed:verifiedRoster==null?null:()=>widget.outbox.retryItem(m['id'],localPin!),child:const Text('Повторить')),
-    Wrap(spacing:6,alignment:WrapAlignment.end,children:[
-      if(look.timestamps&&time!=null)Text(MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(time),alwaysUse24HourFormat:true),style:TextStyle(color:textColor.withValues(alpha:.8),fontSize:11)),
-      if(own&&m['status']!=null)Text(m['status'] as String,style:TextStyle(color:textColor,fontSize:11))
-    ])
+    if(own&&m['status']!=null)
+      Wrap(spacing:6,alignment:WrapAlignment.end,children:[
+        if(timeLabel!=null)timeLabel,
+        Text(m['status'] as String,style:TextStyle(color:textColor,fontSize:11))
+      ])
+    else if(timeLabel!=null)timeLabel
   ]))));
  }
  @override Widget build(BuildContext context){
@@ -985,11 +998,12 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  Text(keyError??'Подключение защищённого чата…',textAlign:TextAlign.center),
  if(safetyCode!=null)FilledButton(onPressed:preparing?null:verify,child:const Text('Сравнить код безопасности')),
  if(!preparing)TextButton(onPressed:prepare,child:const Text('Обновить ключи'))])),
- Expanded(child:ListView.builder(controller:scroll,reverse:true,padding:const EdgeInsets.symmetric(horizontal:9,vertical:12),itemCount:blocked?0:count,itemBuilder:(context,index){
+ Expanded(child:ListView.builder(controller:scroll,reverse:true,scrollCacheExtent:const ScrollCacheExtent.pixels(72),padding:const EdgeInsets.symmetric(horizontal:9,vertical:12),itemCount:blocked?0:count,itemBuilder:(context,index){
    final i=count-index-1;
    final m=i>=messages.length?local[i-messages.length]:messages[i];
-   return KeyedSubtree(key:ValueKey(m['client_id']??m['id']),child:messageBubble({ ...m,
-     if(m['sender_id']==widget.uid && m['local']!=true && m['delivered'] is bool)'status':savedChat?'Сохранено':m['delivered']==true?'Доставлено':'Отправлено'},look));
+   if(m['local']==true)return KeyedSubtree(key:ValueKey(m['id']),child:messageBubble(m,look));
+   return _rendered[m]??=KeyedSubtree(key:ValueKey(m['client_id']??m['id']),child:messageBubble({ ...m,
+     if(m['sender_id']==widget.uid && m['delivered'] is bool)'status':savedChat?'Сохранено':m['delivered']==true?'Доставлено':'Отправлено'},look));
  })),
  uploadStatus(),
  if(progress!=null)LinearProgressIndicator(value:progress==1?null:progress,semanticsLabel:'Загрузка файла'),
