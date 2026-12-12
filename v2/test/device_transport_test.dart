@@ -6,6 +6,32 @@ import 'package:nexchat/multi_e2ee.dart';
 
 void main() {
   test(
+      'Interrupted secret creation stays on the secret endpoint with identical body',
+      () async {
+    final writes = <String>[];
+    final multi = MultiE2ee(NexE2ee('alice'), 'https://localhost', 'test',
+        transport: () => MockClient((req) async {
+              expect(req.url.path, '/chats/secret');
+              expect(req.followRedirects, isFalse);
+              writes.add(req.body);
+              if (writes.length == 1) throw http.ClientException('dropped');
+              return http.Response('{"id":"secret-id","secret":true}', 200);
+            }));
+    expect((await multi.openDirect('bob', secret: true))['id'], 'secret-id');
+    expect(writes.length, 2);
+    expect(writes.toSet().length, 1);
+    multi.closeTransport();
+  });
+  test('Server cannot downgrade a private chat to ordinary on creation',
+      () async {
+    final multi = MultiE2ee(NexE2ee('alice'), 'https://localhost', 'test',
+        transport: () => MockClient((req) async =>
+            http.Response('{"id":"wrong","secret":false}', 200)));
+    await expectLater(multi.openDirect('bob', secret: true), throwsStateError);
+    multi.closeTransport();
+  });
+
+  test(
       'Concurrent device reads share a single recovery. No auth redirects or caching',
       () async {
     int requests = 0, clients = 0;

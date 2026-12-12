@@ -85,7 +85,7 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  late final NexE2ee e2ee;
  late final MultiE2ee multi;
  late final ChatOutbox outbox;
- final chatApiClient=http.Client();
+ final chatApiClient=accountTransport();
  Future<void> registerDevice() async {final device=await multi.register('NEXCHAT / ${Platform.operatingSystem}');if(mounted&&foreground&&device['state']=='active')outbox.connections.warm();}
  Future<void> deviceSettings() async {await Navigator.push(context,MaterialPageRoute(builder:(_)=>DeviceSettings(multi:multi)));if(mounted)setState(()=>selected=null);}
  String folder='Все чаты';
@@ -123,7 +123,16 @@ class _NetworkHomeState extends State<NetworkHome> with WidgetsBindingObserver{
  String name='';bool secret=false;
  final result=await showDialog<String>(context:context,builder:(c)=>AlertDialog(scrollable:true,title:const Text('Новый чат'),content:StatefulBuilder(builder:(context,update)=>Column(mainAxisSize:MainAxisSize.min,children:[TextField(onChanged:(v)=>name=v,decoration:const InputDecoration(hintText:'@username')),SwitchListTile(title:const Text('Секретный чат'),subtitle:const Text('С обязательной сверкой ключей'),value:secret,onChanged:(v)=>update(()=>secret=v))])),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Отмена')),FilledButton(onPressed:()=>Navigator.pop(c,name.trim().replaceFirst(RegExp(r'^@'),'')),child:const Text('Открыть'))]));
  if(result==null||result.isEmpty)return;
- try{final r=await chatApiClient.post(Uri.parse(secret?'$base/chats/secret':'$base/chats'),headers:headers,body:jsonEncode({'username':result,'secret':secret})).timeout(const Duration(seconds:30));if(r.statusCode!=200)throw Exception();final data=Map<String,dynamic>.from(jsonDecode(r.body) as Map);if(secret&&data['secret']!=true)throw StateError('Сервер не поддерживает секретные чаты');if(mounted)open({...data,'title':result});unawaited(refresh());}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Не удалось создать чат. Проверьте имя пользователя.')));}
+ try{
+   final data=await multi.openDirect(result,secret:secret);
+   if(!mounted)return;
+   open({...data,'title':result});
+   unawaited(refresh());
+ }catch(e){
+   if(!mounted)return;
+   final reason=e is DeviceAccessException?'HTTP ${e.status}':e is StateError?'Сервер вернул неверный тип чата':'Проверьте подключение';
+   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('Не удалось создать чат. $reason')));
+ }
  }
  Future<void> replyToStory(Map<String,dynamic> story) async {
   final matches=chats.where((c)=>c['secret']!=true && c['peer_id'].toString()==story['user_id'].toString()).toList();
@@ -320,7 +329,7 @@ class _LiveChatState extends State<LiveChat> with WidgetsBindingObserver{
  String? localPin;
  String? previewPin;
  Future<void> _frames=Future.value();
- final client=http.Client();
+ final client=accountTransport();
  void observeQueue(){if(mounted&&!disposed)setState((){});}
  Future<void> restoreCache()async{
    if(secret)return;

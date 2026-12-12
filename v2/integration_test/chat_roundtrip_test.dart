@@ -34,7 +34,7 @@ void main(){
     await tester.pump(const Duration(milliseconds:150));
     if(finder.evaluate().isNotEmpty)return;
     final captureError=find.byWidgetPredicate((w)=>w is Text&&
-      ['Не удалось отправить запись.', 'Не удалось начать запись.', 'Запись прервана'].any((v)=>w.data?.startsWith(v)??false));
+      ['Не удалось создать чат.', 'Не удалось отправить запись.', 'Не удалось начать запись.', 'Запись прервана', 'Вложение не отправлено'].any((v)=>w.data?.startsWith(v)??false));
     if(captureError.evaluate().isNotEmpty)fail(tester.widget<Text>(captureError.first).data!);
     await tester.runAsync(()=>Future<void>.delayed(const Duration(milliseconds:120)));
    }
@@ -180,8 +180,10 @@ void main(){
   await tap(find.byType(FloatingActionButton));
   await waitFor(find.byType(TextField));
   await tester.enterText(find.byType(TextField).last,'qa_bob');
-  await tap(find.text('Секретный чат'));
-  await tap(find.text('Открыть'));
+  await tap(find.text('Секретный чат').hitTestable());
+  await waitFor(find.byWidgetPredicate((w)=>w is SwitchListTile&&w.value));
+  expect(tester.widget<EditableText>(find.byType(EditableText).last).controller.text,'qa_bob');
+  await tap(find.text('Открыть').hitTestable());
   await waitFor(find.text('Сравнить код безопасности'));
   expect(tester.widget<IconButton>(find.widgetWithIcon(IconButton,Icons.send)).onPressed,isNull);
   final privateCode=await verify(secret:true);

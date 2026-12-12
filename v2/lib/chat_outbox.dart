@@ -15,7 +15,7 @@ typedef ChatRow = Map<String,dynamic>;
 /// A single writer per authenticated account. The exact signed envelope is
 /// committed before POST, so a lost response can be retried byte-for-byte.
 class ChatOutbox extends ChangeNotifier {
-  ChatOutbox(this.multi,{http.Client? transport,this.directory}):client=transport??http.Client();
+  ChatOutbox(this.multi,{http.Client? transport,this.directory}):client=transport??accountTransport();
   final http.Client client;
   final MultiE2ee multi;
   late final connections = ConnectionManager(multi.base, multi.token);

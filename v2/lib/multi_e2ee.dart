@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io' show HttpClient;
+import 'package:http/io_client.dart';
 import 'dart:math';
 import 'package:cryptography/cryptography.dart';
 import 'secure_store.dart';
@@ -11,10 +13,14 @@ class DeviceAccessException implements Exception {
   @override String toString()=>'Ошибка доступа к устройству (HTTP $status)';
 }
 
+// The upstream ASGI keep-alive is five seconds. Retire idle sockets
+// locally before then while still pooling bursts from the chat UI.
+http.Client accountTransport()=>IOClient(HttpClient()..idleTimeout=const Duration(seconds:4));
+
 class MultiE2ee {
  final NexE2ee core;
  final String base,token;
- MultiE2ee(this.core,this.base,this.token,{http.Client Function()? transport}):_factory=transport??http.Client.new;
+ MultiE2ee(this.core,this.base,this.token,{http.Client Function()? transport}):_factory=transport??accountTransport;
  static const storage=SecureStore();
  final _random=Random.secure();
  final _ed=Ed25519();
@@ -56,7 +62,10 @@ class MultiE2ee {
     r=await request(_transport).timeout(const Duration(seconds:30));
   }on http.ClientException{
     // A stale pooled socket can die before headers. Never replay device mutations.
-    if(method!='GET'||_closed)rethrow;
+    // Both direct endpoints get-or-create under a transaction-scoped
+    // pair lock. Repeat only the identical route, never downgrade secret.
+    final direct=method=='POST'&&(path=='/chats'||path=='/chats/secret');
+    if(_closed||method!='GET'&&!direct)rethrow;
     final fresh=_factory();
     _fallback.add(fresh);
     try{r=await request(fresh).timeout(const Duration(seconds:30));}
@@ -65,6 +74,12 @@ class MultiE2ee {
   if(_closed)throw StateError('Transport closed');
   if(r.statusCode!=200)throw DeviceAccessException(r.statusCode);
   return jsonDecode(r.body);
+ }
+ Future<Map<String,dynamic>> openDirect(String name,{required bool secret})async{
+   final response=await api(secret?'/chats/secret':'/chats',method:'POST',body:{'username':name,'secret':secret});
+   final data=Map<String,dynamic>.from(response as Map);
+   if(data['id'] is! String||data['secret']!=secret)throw StateError('Неверный тип чата');
+   return data;
  }
  Future<Map<String,dynamic>>? _registering;
  Future<Map<String,dynamic>> register(String label)=>_registering??=_register(label).whenComplete(()=>_registering=null);
