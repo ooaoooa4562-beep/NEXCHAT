@@ -63,6 +63,7 @@ void main(){
    await tap(find.byIcon(Icons.logout));
    await waitFor(find.text('Войти'));
   }
+  final sendEnabled=find.byWidgetPredicate((w)=> w is IconButton&&w.onPressed!=null&&w.icon is Icon&&(w.icon as Icon).icon==Icons.send);
   Future<String> verify({bool secret=false})async{
    await tap(secret?find.text('Сравнить код безопасности'):find.byTooltip('Код безопасности'));
    await waitFor(find.text('Коды совпадают'));
@@ -70,10 +71,11 @@ void main(){
    expect(codes,isNotEmpty);
    final code=codes.last;
    await tap(find.text('Коды совпадают'));
-   await waitFor(find.byIcon(Icons.send));
+   await waitFor(sendEnabled);
    return code;
   }
   Future<void> send(String value)async{
+   await waitFor(sendEnabled);
    await waitFor(find.byType(TextField));
    await tester.enterText(find.byType(TextField).last,value);
    await tap(find.byIcon(Icons.send));
@@ -88,6 +90,7 @@ void main(){
    final chats=jsonDecode((await http.get(Uri.parse('$url/chats'),headers:headers)).body) as List;
    final chat=chats.singleWhere((c)=>c['secret']==false)['id'] as String;
    final multi=MultiE2ee(NexE2ee(me['id'] as String),url,token);
+   addTearDown(multi.closeTransport);
    await multi.register('NEXCHAT / android');
    final roster=await multi.roster(chat);
    expect(await multi.trusted(chat,roster),isTrue);
