@@ -894,6 +894,12 @@ def test_account_delta_resume_rechecks_delivery_and_hidden_rows(api):
         assert result.status_code == 201, result.text
         return result.json()["id"]
     first,second = send(),send()
+    page, stamps, fingerprint = main.history(bt, chat, sync=True, checkpoint=(None, {}))
+    assert len(page)==2 and all(row["body"] for row in page)
+    unchanged, again, keys = main.history(bt, chat, sync=True, checkpoint=(fingerprint, stamps))
+    assert not unchanged and again == stamps and keys == fingerprint
+    assert main.history(bt, chat, sync=True, checkpoint=("stale", stamps))[0] == page
+    assert main.history(bt,chat)==page
     def subscribe(sock, hint=None):
         sock.send_json({"token":bt,"sync":3})
         assert sock.receive_json() == {"type":"ready","probe":True}

@@ -306,35 +306,63 @@ def history_access(conn, token, chat):
     return row[0]
 
 
-def history(token, chat, before=None, saved=False, pinned=False, sync=False, limit=100):
+def history(token, chat, before=None, saved=False, pinned=False, sync=False, limit=100, checkpoint=None):
     with db() as conn:
         uid = history_access(conn, token, chat)
+        # All fragments are fixed SQL. Client values, cursors and IDs are bound parameters.
+        filters = ["m.chat_id=%s", "m.removed_at IS NULL", "NOT coalesce(p.hidden,false)",
+                   "(m.expires_at IS NULL OR m.expires_at>now())"]
+        args = [uid,chat]
+        if saved:
+            filters.append("p.saved")
+        if pinned:
+            filters.append("m.pinned")
+        if before is not None:
+            filters.append("(m.created_at,m.id)<(SELECT created_at,id FROM messages WHERE id=%s AND chat_id=%s)")
+            args.extend([before,chat])
+        args.append(limit)
+        # Only server-owned, short-lived checkpoints can suppress a body.
+        # Always repeat membership, device, visibility and expiry checks.
+        known = None
+        if sync:
+            roster = [[str(d["id"]),str(d["user_id"]),d["encryption_key"],d["signing_key"]]
+                      for d in active_roster(conn,chat)]
+            fingerprint = digest(json.dumps(["NEXCHAT/roster/v2",str(chat),*roster],separators=(",",":")))
+            if checkpoint and checkpoint[0] == fingerprint:
+                known = checkpoint[1]
+        # xmin is a local change hint only. No transaction IDs are sent to clients.
+        version = "m.xmin::text || '/' || coalesce(p.xmin::text,'')" if checkpoint is not None else "NULL::text"
+        check = f"(%s::jsonb ->> m.id::text) IS DISTINCT FROM ({version})" if known else "true"
+        params = ([json.dumps(known)] if known else []) + args
         with conn.cursor(row_factory=dict_row) as cur:
-            rows = cur.execute("""
-                SELECT m.id, m.sender_id, m.created_at, m.pinned, m.expires_at,
-                       m.delivered_at IS NOT NULL AS delivered,
+            rows=cur.execute(f"""
+                SELECT page.id,page.sender_id,page.created_at,page.pinned,page.expires_at,
+                       page.delivered,page.encryption_version,page.saved,page.version,page.changed,
+                       CASE WHEN page.changed THEN EXISTS(SELECT 1 FROM message_attachments a WHERE a.message_id=page.id) END AS has_attachment,
+                       CASE WHEN page.changed AND page.encryption_version IS NOT NULL THEN page.body END AS body
+                FROM (
+                    SELECT m.id,m.sender_id,m.created_at,m.pinned,m.expires_at,m.body,
+                       m.delivered_at IS NOT NULL AS delivered, coalesce(p.saved,false) AS saved,
                        CASE WHEN m.e2ee_message_id IS NOT NULL THEN 2 WHEN m.e2ee_nonce IS NOT NULL THEN 1 END AS encryption_version,
-                       EXISTS(SELECT 1 FROM message_attachments a WHERE a.message_id=m.id) AS has_attachment,
-                       coalesce(p.saved, false) AS saved,
-                       CASE WHEN m.e2ee_nonce IS NOT NULL OR m.e2ee_message_id IS NOT NULL
-                            THEN m.body END AS body
-                FROM messages m
-                LEFT JOIN message_preferences p ON p.message_id=m.id AND p.user_id=%s
-                WHERE m.chat_id=%s AND m.removed_at IS NULL AND NOT coalesce(p.hidden,false) AND (m.expires_at IS NULL OR m.expires_at>now())
-                  AND (NOT %s OR p.saved) AND (NOT %s OR m.pinned)
-                  AND (%s::uuid IS NULL OR (m.created_at,m.id) < (
-                      SELECT created_at,id FROM messages WHERE id=%s AND chat_id=%s))
-                ORDER BY m.created_at DESC,m.id DESC LIMIT %s
-            """, (uid, chat, saved, pinned, before, before, chat, limit)).fetchall()
-            page = [{**r, "expires_at":r["expires_at"].isoformat() if r["expires_at"] else None,
-                     "id": str(r["id"]), "sender_id": str(r["sender_id"]),
-                     "created_at": r["created_at"].isoformat()} for r in reversed(rows)]
-            if sync:
-                devices = active_roster(conn,chat)
-                roster = [[str(d["id"]),str(d["user_id"]),d["encryption_key"],d["signing_key"]] for d in devices]
-                fingerprint = digest(json.dumps(["NEXCHAT/roster/v2",str(chat),*roster],separators=(",",":")))
-                return page, fingerprint
-            return page
+                       {version} AS version, {check} AS changed
+                    FROM messages m LEFT JOIN message_preferences p ON p.message_id=m.id AND p.user_id=%s
+                    WHERE {' AND '.join(filters)}
+                    ORDER BY m.created_at DESC,m.id DESC LIMIT %s
+                ) page ORDER BY page.created_at,page.id
+            """,params).fetchall()
+        current = {}
+        page = []
+        for row in rows:
+            mid=str(row["id"])
+            current[mid]=row.pop("version")
+            if not row.pop("changed"):
+                continue
+            row.update(id=mid,sender_id=str(row["sender_id"]),created_at=row["created_at"].isoformat(),
+                       expires_at=row["expires_at"].isoformat() if row["expires_at"] else None)
+            page.append(row)
+        if checkpoint is not None:
+            return page, current, fingerprint
+        return (page, fingerprint) if sync else page
 
 
 @app.get("/chats/{chat}/messages")
@@ -652,35 +680,31 @@ async def account_realtime(ws: WebSocket):
             await asyncio.wait_for(ws.send_json(frame), timeout=15)
 
     async def watch_chat(token, chat, sid, resume_keys, known):
-        previous = {}
-        previous_versions = {}
+        stamps, previous_versions = {}, {}
         previous_order = previous_keys = None
         try:
             with chat_events.watch(chat) as wake:
                 while True:
                     wake.clear()
-                    rows, keys = await asyncio.to_thread(history, token, chat, sync=True, limit=40)
-                    current = {row["id"]: row for row in rows}
-                    order = list(current)
-                    if current != previous or order != previous_order or keys != previous_keys:
-                        # Versions describe the full authorized row, including delivery,
-                        # saved/pinned state, expiry and encrypted body. Never trust
-                        # a client version for authorization or for a changed roster.
-                        versions = {
-                            key: previous_versions[key]
-                            if key in previous_versions and previous.get(key) == row
-                            else digest(json.dumps(row, sort_keys=True, separators=(",", ":")))
-                            for key, row in current.items()
-                        }
+                    rows, stamps, keys = await asyncio.to_thread(
+                        history, token, chat, sync=True, limit=40, checkpoint=(previous_keys, stamps))
+                    order = list(stamps)
+                    if rows or order != previous_order or keys != previous_keys:
+                        versions = {key: previous_versions[key] for key in order if key in previous_versions}
+                        for row in rows:
+                            versions[row["id"]] = digest(json.dumps(row, sort_keys=True, separators=(",", ":")))
                         baseline = (known if resume_keys == keys else {}) if previous_order is None else (
                             previous_versions if previous_keys == keys else {})
-                        changed = [key for key in order if baseline.get(key) != versions[key]]
+                        changed = [row for row in rows if baseline.get(row["id"]) != versions[row["id"]]]
                         await emit({"type": "window", "subscription": sid, "chat": str(chat),
-                                    "keys": keys, "ids": order,
-                                    "upserts": [current[key] for key in changed],
-                                    "versions": {key: versions[key] for key in changed}})
-                        previous, previous_versions = current, versions
-                        previous_order, previous_keys = order, keys
+                                    "keys": keys, "ids": order, "upserts": changed,
+                                    "versions": {row["id"]: versions[row["id"]] for row in changed}})
+                        previous_versions, previous_order, previous_keys = versions, order, keys
+                        del changed
+                        if rows:
+                            del row
+                    # Release ciphertext before the long wait on idle subscriptions.
+                    del rows
                     try:
                         await asyncio.wait_for(wake.wait(), timeout=6)
                     except asyncio.TimeoutError:
