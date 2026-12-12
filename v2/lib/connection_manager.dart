@@ -3,6 +3,26 @@ import 'dart:convert';
 import 'dart:io';
 import 'network_monitor.dart';
 
+// The VM WebSocket client performs a GET upgrade. Refuse redirects before
+// any bearer frame can be sent, including on the compatibility endpoint.
+class _UpgradeOnly implements HttpClient {
+  final HttpClient _client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15);
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri uri) async {
+    if (method != 'GET' || uri.scheme != 'https' || uri.userInfo.isNotEmpty)
+      throw StateError('HTTPS required');
+    final request = await _client.openUrl(method, uri);
+    request.followRedirects = false;
+    return request;
+  }
+
+  @override
+  void close({bool force = false}) => _client.close(force: force);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 /// One authenticated transport per NEX account. Chat subscriptions are
 /// independent of the socket lifetime; no keys or plaintext enter this layer.
 class ConnectionManager {
@@ -12,6 +32,19 @@ class ConnectionManager {
   WebSocket? _socket;
   int _next = 0, _epoch = 0;
   Timer? _idle;
+  DateTime? _compatUntil;
+  bool get _useCompat =>
+      _subscriptions.values.any((s) => s._legacy != null || s._openingLegacy) ||
+      (_compatUntil?.isAfter(DateTime.now()) ?? false);
+  void _armIdle() {
+    _idle?.cancel();
+    if (_subscriptions.isNotEmpty) return;
+    final epoch = _epoch;
+    _idle = Timer(Duration(seconds: saver ? 0 : 45), () {
+      if (_subscriptions.isEmpty) _lost(epoch);
+    });
+  }
+
   bool _opening = false, _disposed = false, _suspended = false;
 
   final monitor = NetworkMonitor();
@@ -42,9 +75,11 @@ class ConnectionManager {
     _suspended = false;
   }
 
-  ChatSubscription subscribe(
-      String chat, void Function(Map<String,dynamic>) onFrame, void Function() onLost,
-      {String? resumeKeys, Map<String, String> versions = const {}, void Function(bool)? onTyping}) {
+  ChatSubscription subscribe(String chat,
+      void Function(Map<String, dynamic>) onFrame, void Function() onLost,
+      {String? resumeKeys,
+      Map<String, String> versions = const {},
+      void Function(bool)? onTyping}) {
     if (_disposed) throw StateError('Connection manager closed');
     _idle?.cancel();
     final sub = ChatSubscription._(this, ++_next, chat, onFrame, onLost,
@@ -83,9 +118,15 @@ class ConnectionManager {
   Future<void> _ensure() async {
     if (_disposed || offline || _suspended || _opening || _socket != null)
       return;
+    if (_useCompat) {
+      for (final sub in _subscriptions.values.toList()) {
+        unawaited(_compat(sub));
+      }
+      return;
+    }
     _opening = true;
     final epoch = ++_epoch;
-    final http = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final http = _UpgradeOnly();
     try {
       final uri = Uri.parse('$base/ws/account');
       if (uri.scheme != 'https') throw StateError('HTTPS required');
@@ -103,6 +144,7 @@ class ConnectionManager {
         return;
       }
       _socket = ws;
+      _armIdle();
       ws.pingInterval = const Duration(seconds: 30);
       _send({'token': token, 'sync': 3, 'typing': true});
       final clock = Stopwatch();
@@ -166,6 +208,20 @@ class ConnectionManager {
       for (final sub in _subscriptions.values.toList()) {
         _sendSubscription(sub);
       }
+    } on WebSocketException catch (e) {
+      // ASGI rejects unknown WebSocket paths before upgrade (403/404).
+      // Never retry a rejected token or a subscription authorization error
+      // through another endpoint. Both protocols require the same auth.
+      if (epoch == _epoch &&
+          _socket == null &&
+          [403, 404].contains(e.httpStatusCode)) {
+        _compatUntil = DateTime.now().add(const Duration(minutes: 5));
+        for (final sub in _subscriptions.values.toList()) {
+          unawaited(_compat(sub));
+        }
+      } else {
+        _lost(epoch);
+      }
     } catch (_) {
       _lost(epoch);
     } finally {
@@ -175,20 +231,71 @@ class ConnectionManager {
     }
   }
 
+  Future<void> _compat(ChatSubscription sub) async {
+    if (sub._closed || sub._legacy != null || sub._openingLegacy) return;
+    sub._openingLegacy = true;
+    final client = _UpgradeOnly();
+    void lost() {
+      if (sub._closed) return;
+      sub.close();
+      sub.onLost();
+    }
+
+    try {
+      final uri = Uri.parse('$base/ws/chats/${Uri.encodeComponent(sub.chat)}');
+      if (uri.scheme != 'https') throw StateError('HTTPS required');
+      final ws = await WebSocket.connect(uri.replace(scheme: 'wss').toString(),
+              customClient: client)
+          .timeout(const Duration(seconds: 25), onTimeout: () {
+        client.close(force: true);
+        throw TimeoutException('WebSocket connection timed out');
+      });
+      if (sub._closed) {
+        await ws.close();
+        return;
+      }
+      sub._legacy = ws;
+      ws.pingInterval = const Duration(seconds: 30);
+      final auth = jsonEncode({'token': token, 'sync': 2});
+      ws.add(auth);
+      monitor.sent += utf8.encode(auth).length;
+      ws.listen((event) {
+        if (sub._closed) return;
+        try {
+          final frame = jsonDecode(event as String) as Map<String, dynamic>;
+          if (frame['type'] != 'window' || frame['keys'] is! String)
+            throw const FormatException();
+          monitor.received += utf8.encode(event).length;
+          monitor.connected = true;
+          monitor.update();
+          sub.onFrame(frame);
+        } catch (_) {
+          lost();
+        }
+      }, onDone: lost, onError: (Object _) => lost(), cancelOnError: true);
+    } catch (_) {
+      scheduleMicrotask(lost);
+    } finally {
+      sub._openingLegacy = false;
+      client.close();
+    }
+  }
+
   void _typing(ChatSubscription sub, bool active) {
     if (_typingSupported && _socket != null && _subscriptions[sub.id] == sub) {
-      _send({'op':'typing','id':sub.id,'active':active});
+      _send({'op': 'typing', 'id': sub.id, 'active': active});
     }
   }
 
   void _unsubscribe(ChatSubscription sub) {
     if (_subscriptions.remove(sub.id) == sub) {
-      _send({'op': 'unsubscribe', 'id': sub.id});
-      if (_subscriptions.isEmpty) {
-        final epoch=_epoch;
-        if(saver){_lost(epoch);}else{
-          _idle=Timer(const Duration(seconds:45),(){if(_subscriptions.isEmpty)_lost(epoch);});
-        }
+      sub._shutdownLegacy();
+      if (_socket != null) {
+        _send({'op': 'unsubscribe', 'id': sub.id});
+        _armIdle();
+      } else if (_subscriptions.isEmpty) {
+        monitor.connected = false;
+        monitor.update();
       }
     }
   }
@@ -210,6 +317,7 @@ class ConnectionManager {
     _subscriptions.clear();
     for (final sub in previous) {
       sub._closed = true;
+      sub._shutdownLegacy();
       sub.onLost();
     }
   }
@@ -225,6 +333,7 @@ class ConnectionManager {
     // Logout must not schedule a new retry in a dying widget.
     for (final sub in _subscriptions.values) {
       sub._closed = true;
+      sub._shutdownLegacy();
     }
     _subscriptions.clear();
     _lost(_epoch);
@@ -235,15 +344,25 @@ class ChatSubscription {
   ChatSubscription._(this._manager, this.id, this.chat, this.onFrame,
       this.onLost, this.resumeKeys, this.versions, this.onTyping);
   final void Function(bool)? onTyping;
-  void typing(bool active) { if (!_closed) _manager._typing(this,active); }
+  void typing(bool active) {
+    if (!_closed) _manager._typing(this, active);
+  }
+
   final String? resumeKeys;
   final Map<String, String> versions;
   final ConnectionManager _manager;
   final int id;
   final String chat;
-  final void Function(Map<String,dynamic>) onFrame;
+  final void Function(Map<String, dynamic>) onFrame;
   final void Function() onLost;
-  bool _closed = false;
+  bool _closed = false, _openingLegacy = false;
+  WebSocket? _legacy;
+  void _shutdownLegacy() {
+    final ws = _legacy;
+    _legacy = null;
+    if (ws != null)
+      unawaited(ws.close().then<void>((_) {}, onError: (Object _) {}));
+  }
 
   void close() {
     if (_closed) return;
