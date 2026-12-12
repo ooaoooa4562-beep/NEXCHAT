@@ -9,4 +9,8 @@ with open(sys.argv[1], "w") as f:
     json.dump({"TELEGRAM_API_ID": os.environ.get("TG_API_ID") or "0",
                "TELEGRAM_API_HASH": os.environ.get("TG_API_HASH", "")}, f)
 PYCONFIG
-flutter build apk --debug --no-pub --dart-define-from-file="$config"
+if [[ "${1:-debug}" == release ]]; then
+  flutter build apk --release --no-pub --build-number="$(git rev-list --count HEAD)" --dart-define-from-file="$config"
+else
+  flutter build apk --debug --no-pub --dart-define-from-file="$config"
+fi

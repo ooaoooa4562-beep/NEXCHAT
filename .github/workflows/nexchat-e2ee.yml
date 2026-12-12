@@ -69,6 +69,12 @@ jobs:
       TELEGRAM_API_ID: ${{ github.ref == 'refs/heads/main' && secrets.TELEGRAM_API_ID || '' }}
       TELEGRAM_API_HASH: ${{ github.ref == 'refs/heads/main' && secrets.TELEGRAM_API_HASH || '' }}
 
+      NEXCHAT_KEYSTORE_BASE64: ${{ github.ref == 'refs/heads/main' && secrets.NEXCHAT_KEYSTORE_BASE64 || '' }}
+      NEXCHAT_STORE_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.NEXCHAT_STORE_PASSWORD || '' }}
+      NEXCHAT_KEY_ALIAS: ${{ github.ref == 'refs/heads/main' && secrets.NEXCHAT_KEY_ALIAS || '' }}
+      NEXCHAT_KEY_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.NEXCHAT_KEY_PASSWORD || '' }}
+      NEXCHAT_CERT_SHA256: ${{ github.ref == 'refs/heads/main' && secrets.NEXCHAT_CERT_SHA256 || '' }}
+
   windows:
     runs-on: windows-latest
     needs: [api, flutter]

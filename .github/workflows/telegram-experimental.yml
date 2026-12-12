@@ -11,6 +11,16 @@ on:
         required: false
       TELEGRAM_API_HASH:
         required: false
+      NEXCHAT_KEYSTORE_BASE64:
+        required: false
+      NEXCHAT_STORE_PASSWORD:
+        required: false
+      NEXCHAT_KEY_ALIAS:
+        required: false
+      NEXCHAT_KEY_PASSWORD:
+        required: false
+      NEXCHAT_CERT_SHA256:
+        required: false
 permissions:
   contents: read
 env:
@@ -67,6 +77,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: tdjson-*
@@ -98,12 +110,40 @@ jobs:
           flutter analyze --no-pub
           flutter test --no-pub test
           bash tool/build_tdlib_android.sh
-          python - <<'PY'
-          from zipfile import ZipFile
-          with ZipFile('build/app/outputs/flutter-apk/app-debug.apk') as apk:
-              for abi in ('arm64-v8a','armeabi-v7a','x86_64'):
-                  assert apk.getinfo(f'lib/{abi}/libtdjson.so').file_size > 0
-          PY
+          python3 tool/verify_apk.py build/app/outputs/flutter-apk/app-debug.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs build/app/outputs/flutter-apk/app-debug.apk
+      - name: Check release signing configuration
+        if: github.ref == 'refs/heads/main'
+        id: release
+        env:
+          READY: ${{ secrets.NEXCHAT_KEYSTORE_BASE64 != '' && secrets.NEXCHAT_STORE_PASSWORD != '' && secrets.NEXCHAT_KEY_ALIAS != '' && secrets.NEXCHAT_KEY_PASSWORD != '' && secrets.NEXCHAT_CERT_SHA256 != '' }}
+        run: |
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          if [[ "$READY" != true ]]; then echo "::warning::Original signing credentials unavailable. Debug artifact only."; fi
+      - name: Build unsigned release with monotonically increasing version code
+        if: steps.release.outputs.ready == 'true'
+        working-directory: v2
+        env:
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: bash tool/build_tdlib_android.sh release
+      - name: Sign release and verify pinned public fingerprint
+        if: steps.release.outputs.ready == 'true'
+        working-directory: v2
+        env:
+          NEXCHAT_KEYSTORE_BASE64: ${{ secrets.NEXCHAT_KEYSTORE_BASE64 }}
+          NEXCHAT_STORE_PASSWORD: ${{ secrets.NEXCHAT_STORE_PASSWORD }}
+          NEXCHAT_KEY_ALIAS: ${{ secrets.NEXCHAT_KEY_ALIAS }}
+          NEXCHAT_KEY_PASSWORD: ${{ secrets.NEXCHAT_KEY_PASSWORD }}
+          NEXCHAT_CERT_SHA256: ${{ secrets.NEXCHAT_CERT_SHA256 }}
+        run: bash tool/sign_apk.sh
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.ready == 'true'
+        with:
+          name: nexchat-v2-android-release
+          path: v2/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact_name || 'nexchat-telegram-apk' }}
