@@ -1,0 +1,83 @@
+name: NEXCHAT V2 Android launch diagnostics
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Main branch NEXCHAT V2 run with the debug APK
+        required: true
+        type: string
+      sha256:
+        description: Expected SHA-256 of app-debug.apk
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 34]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require a trusted main branch build from this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+        run: |
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .head_branch == "main" and .head_repository.full_name == $repo and
+              .path == ".github/workflows/nexchat-e2ee.yml" and
+              (.event == "push" or .event == "workflow_dispatch")'
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexchat-v2-android-debug
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          path: v2/qa-artifact
+      - name: Check exact APK and prepare emulator
+        working-directory: v2
+        env:
+          EXPECTED: ${{ inputs.sha256 }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          echo "$EXPECTED  qa-artifact/app-debug.apk" | sha256sum -c -
+          python3 tool/verify_apk.py qa-artifact/app-debug.apk
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          cat > /tmp/inspect-abi.sh <<'SH'
+          set -euo pipefail
+          adb logcat -c
+          status=0
+          bash tool/test_apk_abis.sh || status=$?
+          mkdir -p qa-abi
+          adb logcat -d -b crash -b main -b system -v brief \
+            AndroidRuntime:E DEBUG:F libc:F linker:E NativeBridge:E \
+            ndk_translation:E flutter:E ActivityManager:W "*:S" |
+            grep -Ei "nexchat|Fatal signal|Abort message|libflutter|libtdjson|UnsatisfiedLinkError|SIG(SEGV|ABRT|ILL)|ndk_translation|dlopen|Exception|failed to load" |
+            cut -c1-320 | tail -160 >qa-abi/startup-errors.txt || true
+          exit "$status"
+          SH
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          working-directory: v2
+          script: bash /tmp/inspect-abi.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apk-launch-api-${{ matrix.api }}
+          path: v2/qa-abi
